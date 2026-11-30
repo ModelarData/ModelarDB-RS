@@ -269,16 +269,18 @@ impl Operations for DataFolder {
             .map_err(|error| error.into())
     }
 
-    /// Drop the table with the name in `table_name` by deregistering the table from the Apache
-    /// Arrow DataFusion session, deleting all the table files from the Delta Lake, and deleting the
-    /// table metadata from the Delta Lake. If the table could not be deregistered or the metadata
-    /// or data could not be dropped, [`ModelarDbEmbeddedError`] is returned.
+    /// Drop the table with the name in `table_name` by deleting the table metadata and all the
+    /// table files from the Delta Lake and then deregistering the table from the Apache DataFusion
+    /// session. If the table does not exist, could not be dropped, or could not be deregistered,
+    /// [`ModelarDbEmbeddedError`] is returned.
     async fn drop(&mut self, table_name: &str) -> Result<()> {
-        // Drop the table from the Apache Arrow DataFusion session.
-        self.session_context().deregister_table(table_name)?;
+        // Check that the table exists and give a consistent error message if it does not.
+        registered_table_metadata(self, table_name).await?;
 
-        // Drop the table from the Delta Lake.
+        // The table is dropped before it is deregistered, so it is still registered if it could
+        // not be dropped.
         self.drop_table(table_name).await?;
+        self.session_context().deregister_table(table_name)?;
 
         Ok(())
     }
