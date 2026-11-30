@@ -560,36 +560,29 @@ mod tests {
         );
     }
 
+    // Tests for tables().
     #[tokio::test]
     async fn test_tables() {
         let temp_dir = tempfile::tempdir().unwrap();
         let mut data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
 
-        let table_names = data_folder.tables().await.unwrap();
-        assert!(table_names.is_empty());
+        assert!(data_folder.tables().await.unwrap().is_empty());
 
         data_folder
             .create(
-                NORMAL_TABLE_NAME,
-                TableType::NormalTable(normal_table_schema()),
+                TABLE_NAME,
+                query_schema(),
+                error_bounds(),
+                generated_columns(),
             )
             .await
             .unwrap();
+        create_lossless_table(&mut data_folder).await;
 
-        data_folder
-            .create(
-                TIME_SERIES_TABLE_NAME,
-                TableType::TimeSeriesTable(
-                    time_series_table_schema(),
-                    HashMap::new(),
-                    HashMap::new(),
-                ),
-            )
-            .await
-            .unwrap();
-
-        let table_names = data_folder.tables().await.unwrap();
-        assert_eq!(table_names, vec![NORMAL_TABLE_NAME, TIME_SERIES_TABLE_NAME]);
+        assert_eq!(
+            data_folder.tables().await.unwrap(),
+            vec![LOSSLESS_TABLE_NAME, TABLE_NAME]
+        );
     }
 
     #[tokio::test]
