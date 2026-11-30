@@ -605,97 +605,51 @@ mod tests {
         assert_eq!(result.unwrap_err().to_string(), missing_table_error());
     }
 
+    // Tests for write().
     #[tokio::test]
-    async fn test_write_to_normal_table() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_normal_table().await;
-        let mut delta_table = data_folder.delta_table(NORMAL_TABLE_NAME).await.unwrap();
-
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 0);
+    async fn test_write() {
+        let (_temp_dir, mut data_folder) = create_data_folder_with_table().await;
 
         data_folder
-            .write(NORMAL_TABLE_NAME, normal_table_data())
+            .write(TABLE_NAME, stored_record_batch())
             .await
             .unwrap();
 
-        delta_table.load().await.unwrap();
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_write_empty_data_to_normal_table() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_normal_table().await;
-
-        let empty_data = RecordBatch::new_empty(Arc::new(normal_table_schema()));
-        let result = data_folder.write(NORMAL_TABLE_NAME, empty_data).await;
-
+        // The error bounds of the table should have been applied to the data once.
         assert_eq!(
-            result.unwrap_err().to_string(),
-            "Invalid Argument Error: The uncompressed data is empty."
+            read_stored_columns(&mut data_folder, TABLE_NAME).await,
+            apply_error_bounds(stored_record_batch())
+        );
+        assert_ne!(
+            read_stored_columns(&mut data_folder, TABLE_NAME).await,
+            stored_record_batch()
         );
     }
 
     #[tokio::test]
-    async fn test_write_data_with_invalid_schema_to_normal_table() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_normal_table().await;
+    async fn test_write_empty_data() {
+        let (_temp_dir, mut data_folder) = create_data_folder_with_table().await;
 
-        let result = data_folder
-            .write(NORMAL_TABLE_NAME, invalid_table_data())
-            .await;
+        let empty_data = RecordBatch::new_empty(table::table_metadata().stored_schema);
+        let result = data_folder.write(TABLE_NAME, empty_data).await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Invalid Argument Error: The data is empty."
+        );
+    }
+
+    #[tokio::test]
+    async fn test_write_data_with_invalid_schema() {
+        let (_temp_dir, mut data_folder) = create_data_folder_with_table().await;
+
+        let result = data_folder.write(TABLE_NAME, lossless_record_batch()).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
             format!(
-                "Invalid Argument Error: The uncompressed data does not \
-                match the schema for the table: {NORMAL_TABLE_NAME}."
-            )
-        );
-    }
-
-    #[tokio::test]
-    async fn test_write_to_time_series_table() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_time_series_table().await;
-        let mut delta_table = data_folder
-            .delta_table(TIME_SERIES_TABLE_NAME)
-            .await
-            .unwrap();
-
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 0);
-
-        data_folder
-            .write(TIME_SERIES_TABLE_NAME, time_series_table_data())
-            .await
-            .unwrap();
-
-        delta_table.load().await.unwrap();
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 4);
-    }
-
-    #[tokio::test]
-    async fn test_write_empty_data_to_time_series_table() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_time_series_table().await;
-
-        let empty_data = RecordBatch::new_empty(Arc::new(time_series_table_schema()));
-        let result = data_folder.write(TIME_SERIES_TABLE_NAME, empty_data).await;
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "Invalid Argument Error: The uncompressed data is empty."
-        );
-    }
-
-    #[tokio::test]
-    async fn test_write_data_with_invalid_schema_to_time_series_table() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_time_series_table().await;
-
-        let result = data_folder
-            .write(TIME_SERIES_TABLE_NAME, invalid_table_data())
-            .await;
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!(
-                "Invalid Argument Error: The uncompressed data does not \
-                match the schema for the table: {TIME_SERIES_TABLE_NAME}."
+                "Invalid Argument Error: The data does not match the schema of the table \
+                 '{TABLE_NAME}'."
             )
         );
     }
@@ -706,56 +660,10 @@ mod tests {
         let mut data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
 
         let result = data_folder
-            .write(MISSING_TABLE_NAME, time_series_table_data())
+            .write(MISSING_TABLE_NAME, stored_record_batch())
             .await;
 
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!("Invalid Argument Error: {MISSING_TABLE_NAME} is not a table.")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_read_time_series_table_from_normal_table() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_normal_table().await;
-
-        let result = data_folder_read_time_series_table(
-            &mut data_folder,
-            NORMAL_TABLE_NAME,
-            &[],
-            &[],
-            None,
-            None,
-            HashMap::new(),
-        )
-        .await;
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!("Invalid Argument Error: {NORMAL_TABLE_NAME} is not a time series table.")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_read_time_series_table_from_missing_table() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let mut data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
-
-        let result = data_folder_read_time_series_table(
-            &mut data_folder,
-            MISSING_TABLE_NAME,
-            &[],
-            &[],
-            None,
-            None,
-            HashMap::new(),
-        )
-        .await;
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!("Invalid Argument Error: {MISSING_TABLE_NAME} is not a time series table.")
-        );
+        assert_eq!(result.unwrap_err().to_string(), missing_table_error());
     }
 
     #[tokio::test]
