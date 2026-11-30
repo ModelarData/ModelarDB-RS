@@ -296,13 +296,12 @@ impl Operations for DataFolder {
         table_name: &str,
         maybe_retention_period_in_seconds: Option<u64>,
     ) -> Result<()> {
-        if self.tables().await?.contains(&table_name.to_owned()) {
-            self.vacuum_table(table_name, maybe_retention_period_in_seconds)
-                .await
-                .map_err(|error| error.into())
-        } else {
-            Err(table_does_not_exist_error(table_name))
-        }
+        // Check that the table exists and give a consistent error message if it does not.
+        registered_table_metadata(self, table_name).await?;
+
+        self.vacuum_table(table_name, maybe_retention_period_in_seconds)
+            .await
+            .map_err(|error| error.into())
     }
 
     /// Optimize the table with the name in `table_name` by merging its many small files into
@@ -314,13 +313,12 @@ impl Operations for DataFolder {
         table_name: &str,
         maybe_target_size_in_bytes: Option<u64>,
     ) -> Result<()> {
-        if self.tables().await?.contains(&table_name.to_owned()) {
-            self.optimize_table(table_name, maybe_target_size_in_bytes)
-                .await
-                .map_err(|error| error.into())
-        } else {
-            Err(table_does_not_exist_error(table_name))
-        }
+        // Check that the table exists and give a consistent error message if it does not.
+        registered_table_metadata(self, table_name).await?;
+
+        self.optimize_table(table_name, maybe_target_size_in_bytes)
+            .await
+            .map_err(|error| error.into())
     }
 }
 
