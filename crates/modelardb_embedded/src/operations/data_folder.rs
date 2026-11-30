@@ -257,16 +257,16 @@ impl Operations for DataFolder {
             .map_err(|error| error.into())
     }
 
-    /// Truncate the table with the name in `table_name` by deleting the table data in the data
-    /// Delta Lake. If the data could not be deleted, [`ModelarDbEmbeddedError`] is returned.
+    /// Truncate the table with the name in `table_name` by deleting the table data in the Delta
+    /// Lake. If the table does not exist or the data could not be deleted,
+    /// [`ModelarDbEmbeddedError`] is returned.
     async fn truncate(&mut self, table_name: &str) -> Result<()> {
-        if self.tables().await?.contains(&table_name.to_owned()) {
-            self.truncate_table(table_name)
-                .await
-                .map_err(|error| error.into())
-        } else {
-            Err(table_does_not_exist_error(table_name))
-        }
+        // Check that the table exists and give a consistent error message if it does not.
+        registered_table_metadata(self, table_name).await?;
+
+        self.truncate_table(table_name)
+            .await
+            .map_err(|error| error.into())
     }
 
     /// Drop the table with the name in `table_name` by deregistering the table from the Apache
