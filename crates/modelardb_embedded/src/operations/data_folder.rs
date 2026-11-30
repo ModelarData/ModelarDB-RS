@@ -837,198 +837,107 @@ mod tests {
         );
     }
 
+    // Tests for move().
     #[tokio::test]
-    async fn test_copy_time_series_table_from_time_series_table_to_time_series_table() {
-        let (_temp_dir, mut source) = create_data_folder_with_time_series_table().await;
-        let (_temp_dir, mut target) = create_data_folder_with_time_series_table().await;
-
-        let sql = format!("SELECT * FROM {TIME_SERIES_TABLE_NAME}");
-        let target_actual_result = data_folder_read(&mut target, &sql).await.unwrap();
-        assert_eq!(target_actual_result.num_rows(), 0);
+    async fn test_move() {
+        let (_temp_dir, mut source) = create_data_folder_with_table().await;
+        let (_temp_dir, mut target) = create_data_folder_with_table().await;
 
         source
-            .write(TIME_SERIES_TABLE_NAME, time_series_table_data())
+            .write(TABLE_NAME, stored_record_batch())
             .await
             .unwrap();
 
         source
-            .copy_time_series_table(
-                TIME_SERIES_TABLE_NAME,
-                &target,
-                TIME_SERIES_TABLE_NAME,
-                None,
-                None,
-                HashMap::new(),
-            )
+            .r#move(TABLE_NAME, &mut target, TABLE_NAME)
             .await
             .unwrap();
 
-        let source_actual_result = data_folder_read(&mut source, &sql).await.unwrap();
-        let target_actual_result = data_folder_read(&mut target, &sql).await.unwrap();
+        // The data is moved like a normal write, so the error bounds of the target table are
+        // applied to the data again.
+        assert_eq!(
+            read_stored_columns(&mut target, TABLE_NAME).await,
+            apply_error_bounds(apply_error_bounds(stored_record_batch()))
+        );
 
-        assert_eq!(source_actual_result, sorted_time_series_table_data());
-        assert_eq!(target_actual_result, source_actual_result);
+        // The data is removed from the source table, but the table still exists.
+        assert_eq!(active_file_count(&source, TABLE_NAME).await, 0);
+        assert_table_exists(&source, TABLE_NAME).await;
     }
 
     #[tokio::test]
-    async fn test_copy_time_series_table_from_time_series_table_to_time_series_table_with_timestamps()
-     {
-        let (_temp_dir, mut source) = create_data_folder_with_time_series_table().await;
-        let (_temp_dir, mut target) = create_data_folder_with_time_series_table().await;
+    async fn test_move_empty_table() {
+        let (_temp_dir, mut source) = create_data_folder_with_table().await;
+        let (_temp_dir, mut target) = create_data_folder_with_table().await;
 
-        let sql = format!("SELECT * FROM {TIME_SERIES_TABLE_NAME}");
-        let target_actual_result = data_folder_read(&mut target, &sql).await.unwrap();
-        assert_eq!(target_actual_result.num_rows(), 0);
-
-        // Force the physical data to have multiple segments by writing the data in three parts.
-        for i in 0..3 {
-            source
-                .write(
-                    TIME_SERIES_TABLE_NAME,
-                    time_series_table_data().slice(i * 2, 2),
-                )
-                .await
-                .unwrap();
-        }
+        let source_version = source.delta_table(TABLE_NAME).await.unwrap().version();
 
         source
-            .copy_time_series_table(
-                TIME_SERIES_TABLE_NAME,
-                &target,
-                TIME_SERIES_TABLE_NAME,
-                Some("1970-01-01T00:00:00.000150"),
-                Some("1970-01-01T00:00:00.000250"),
-                HashMap::new(),
-            )
+            .r#move(TABLE_NAME, &mut target, TABLE_NAME)
             .await
             .unwrap();
 
-        let source_actual_result = data_folder_read(&mut source, &sql).await.unwrap();
-        let target_actual_result = data_folder_read(&mut target, &sql).await.unwrap();
-
-        assert_eq!(source_actual_result, sorted_time_series_table_data());
-        assert_eq!(target_actual_result, time_series_table_data().slice(2, 2));
+        // Nothing is written to the target table and nothing is committed to the source table.
+        assert_eq!(active_file_count(&target, TABLE_NAME).await, 0);
+        assert_eq!(
+            source.delta_table(TABLE_NAME).await.unwrap().version(),
+            source_version
+        );
     }
 
     #[tokio::test]
-    async fn test_copy_time_series_table_from_time_series_table_to_time_series_table_with_invalid_timestamps()
-     {
-        let (_temp_dir, mut source) = create_data_folder_with_time_series_table().await;
-        let (_temp_dir, target) = create_data_folder_with_time_series_table().await;
+    async fn test_move_to_table_with_invalid_schema() {
+        let (_temp_dir, mut source) = create_data_folder_with_table().await;
+        let (_temp_dir, mut target) = create_data_folder_with_table().await;
+        create_lossless_table(&mut target).await;
 
         source
-            .write(TIME_SERIES_TABLE_NAME, time_series_table_data())
+            .write(TABLE_NAME, stored_record_batch())
             .await
             .unwrap();
 
-        let invalid_start_time = "01/01/1970T00:00:00.000150";
         let result = source
-            .copy_time_series_table(
-                TIME_SERIES_TABLE_NAME,
-                &target,
-                TIME_SERIES_TABLE_NAME,
-                Some(invalid_start_time),
-                Some("01/01/1970T00:00:00.000250"),
-                HashMap::new(),
-            )
+            .r#move(TABLE_NAME, &mut target, LOSSLESS_TABLE_NAME)
             .await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
             format!(
-                "DataFusion Error: Optimizer rule 'simplify_expressions' failed\ncaused by\nArrow error: \
-                 Parser error: Error parsing timestamp from '{invalid_start_time}': error parsing date"
+                "Invalid Argument Error: The data does not match the schema of the table \
+                 '{LOSSLESS_TABLE_NAME}'."
             )
         );
+        assert_table_not_moved(&mut source, &target, LOSSLESS_TABLE_NAME).await;
     }
 
     #[tokio::test]
-    async fn test_copy_time_series_table_from_time_series_table_to_time_series_table_with_generated_column()
-     {
-        let (_temp_dir, mut source) = create_data_folder_with_time_series_table().await;
-        let (_temp_dir, mut target) =
-            create_data_folder_with_time_series_table_with_generated_column().await;
-
-        let target_sql = format!("SELECT * FROM {TIME_SERIES_TABLE_WITH_GENERATED_COLUMN_NAME}");
-        let target_actual_result = data_folder_read(&mut target, &target_sql).await.unwrap();
-        assert_eq!(target_actual_result.num_rows(), 0);
+    async fn test_move_to_missing_table() {
+        let (_temp_dir, mut source) = create_data_folder_with_table().await;
+        let (_temp_dir, mut target) = create_data_folder_with_table().await;
 
         source
-            .write(TIME_SERIES_TABLE_NAME, time_series_table_data())
+            .write(TABLE_NAME, stored_record_batch())
             .await
             .unwrap();
-
-        // Even though the query schemas are different, the data should still be copied.
-        source
-            .copy_time_series_table(
-                TIME_SERIES_TABLE_NAME,
-                &target,
-                TIME_SERIES_TABLE_WITH_GENERATED_COLUMN_NAME,
-                None,
-                None,
-                HashMap::new(),
-            )
-            .await
-            .unwrap();
-
-        let source_sql = format!("SELECT * FROM {TIME_SERIES_TABLE_NAME}");
-        let source_actual_result = data_folder_read(&mut source, &source_sql).await.unwrap();
-
-        let target_actual_result = data_folder_read(&mut target, &target_sql).await.unwrap();
-
-        assert_eq!(source_actual_result, sorted_time_series_table_data());
-        assert_generated_column_result_eq(target_actual_result, source_actual_result);
-    }
-
-    #[tokio::test]
-    async fn test_copy_time_series_table_from_data_folder_to_client() {
-        let (_temp_dir, source) = create_data_folder_with_time_series_table().await;
-        let target_client = lazy_modelardb_client();
 
         let result = source
-            .copy_time_series_table(
-                TIME_SERIES_TABLE_NAME,
-                &target_client,
-                TIME_SERIES_TABLE_NAME,
-                None,
-                None,
-                HashMap::new(),
-            )
+            .r#move(TABLE_NAME, &mut target, MISSING_TABLE_NAME)
             .await;
 
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "Invalid Argument Error: target is not a data folder.".to_owned()
-        );
+        assert_eq!(result.unwrap_err().to_string(), missing_table_error());
+        assert_table_not_moved(&mut source, &target, TABLE_NAME).await;
     }
 
     #[tokio::test]
-    async fn test_read_normal_table() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_normal_table().await;
+    async fn test_move_from_missing_table() {
+        let (_temp_dir, mut source) = create_data_folder_with_table().await;
+        let (_temp_dir, mut target) = create_data_folder_with_table().await;
 
-        let expected_result = normal_table_data();
-        data_folder
-            .write(NORMAL_TABLE_NAME, expected_result.clone())
-            .await
-            .unwrap();
+        let result = source
+            .r#move(MISSING_TABLE_NAME, &mut target, TABLE_NAME)
+            .await;
 
-        let sql = format!("SELECT * FROM {NORMAL_TABLE_NAME}");
-        let actual_result = data_folder_read(&mut data_folder, &sql).await.unwrap();
-
-        assert_eq!(actual_result, expected_result);
-    }
-
-    #[tokio::test]
-    async fn test_read_empty_normal_table() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_normal_table().await;
-
-        let sql = format!("SELECT * FROM {NORMAL_TABLE_NAME}");
-        let actual_result = data_folder_read(&mut data_folder, &sql).await.unwrap();
-
-        assert_eq!(
-            actual_result,
-            RecordBatch::new_empty(Arc::new(Schema::empty()))
-        );
+        assert_eq!(result.unwrap_err().to_string(), missing_table_error());
     }
 
     #[tokio::test]
