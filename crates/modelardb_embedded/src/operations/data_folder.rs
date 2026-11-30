@@ -770,7 +770,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_copy_with_generated_column() {
+    async fn test_copy_with_invalid_schema() {
         let (_temp_dir, mut source) = create_data_folder_with_table().await;
         let (_temp_dir, mut target) = create_data_folder_with_table().await;
 
@@ -779,7 +779,8 @@ mod tests {
             .await
             .unwrap();
 
-        // Generated columns are computed, so they cannot be written to the target table.
+        // SELECT * includes the generated column, so the result does not match the stored schema of
+        // the target table.
         let sql = format!("SELECT * FROM {TABLE_NAME}");
         let result = source.copy(&sql, &mut target, TABLE_NAME).await;
 
