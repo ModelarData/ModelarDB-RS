@@ -157,53 +157,28 @@ impl Operations for DataFolder {
         Ok((*table_metadata.query_schema).clone())
     }
 
-    /// Writes the data in `uncompressed_data` to the table with the table name in `table_name`. If
-    /// `uncompressed_data` is empty, the schema of `uncompressed_data` does not match the schema of
-    /// the table, or the data could not be written to the table, [`ModelarDbEmbeddedError`] is
-    /// returned.
-    async fn write(&mut self, table_name: &str, uncompressed_data: RecordBatch) -> Result<()> {
-        if uncompressed_data.num_rows() == 0 {
+    /// Writes the data in `data` to the table with the name in `table_name` after applying the
+    /// error bounds of the table to it. If `data` is empty, the schema of `data` does not match the
+    /// stored schema of the table, or the data could not be written to the table,
+    /// [`ModelarDbEmbeddedError`] is returned.
+    async fn write(&mut self, table_name: &str, data: RecordBatch) -> Result<()> {
+        if data.num_rows() == 0 {
             return Err(ModelarDbEmbeddedError::InvalidArgument(
-                "The uncompressed data is empty.".to_owned(),
+                "The data is empty.".to_owned(),
             ));
         }
 
-        let schema_mismatch_error = ModelarDbEmbeddedError::InvalidArgument(format!(
-            "The uncompressed data does not match the schema for the table: {table_name}."
-        ));
+        let table_metadata = registered_table_metadata(self, table_name).await?;
 
-        if let Some(time_series_table_metadata) = self
-            .time_series_table_metadata_for_registered_time_series_table(table_name)
-            .await
-        {
-            // Time series table.
-            if !schemas_are_compatible(
-                &uncompressed_data.schema(),
-                &time_series_table_metadata.schema,
-            ) {
-                return Err(schema_mismatch_error);
-            }
-
-            let compressed_data = modelardb_compression::try_compress_multivariate_time_series(
-                &time_series_table_metadata,
-                &uncompressed_data,
-            )?;
-
-            self.write_record_batches(table_name, compressed_data)
-                .await?;
-        } else if let Some(normal_table_schema) = self.normal_table_schema(table_name).await {
-            // Normal table.
-            if !schemas_are_compatible(&uncompressed_data.schema(), &normal_table_schema) {
-                return Err(schema_mismatch_error);
-            }
-
-            self.write_record_batches(table_name, vec![uncompressed_data])
-                .await?;
-        } else {
+        if !schemas_are_compatible(&data.schema(), &table_metadata.stored_schema) {
             return Err(ModelarDbEmbeddedError::InvalidArgument(format!(
-                "{table_name} is not a table."
+                "The data does not match the schema of the table '{table_name}'."
             )));
         }
+
+        let data = modelardb_compression::apply_error_bounds(&table_metadata, data)?;
+        self.write_record_batches(table_name, &[data], HashSet::new())
+            .await?;
 
         Ok(())
     }
