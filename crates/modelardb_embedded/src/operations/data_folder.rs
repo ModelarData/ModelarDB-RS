@@ -544,9 +544,28 @@ impl Operations for DataFolder {
     }
 }
 
+/// Return the [`TableMetadata`] of the table with `table_name` if it is registered in
+/// `data_folder`, otherwise [`ModelarDbEmbeddedError`] is returned.
+async fn registered_table_metadata(
+    data_folder: &DataFolder,
+    table_name: &str,
+) -> Result<Arc<TableMetadata>> {
+    data_folder
+        .table_metadata_for_registered_table(table_name)
+        .await
+        .ok_or_else(|| table_does_not_exist_error(table_name))
+}
+
+/// Return a [`ModelarDbEmbeddedError`] stating that the table with `table_name` does not exist.
+fn table_does_not_exist_error(table_name: &str) -> ModelarDbEmbeddedError {
+    ModelarDbEmbeddedError::InvalidArgument(format!(
+        "Table with name '{table_name}' does not exist."
+    ))
+}
+
 /// Compare `source_schema` and `target_schema` and return [`true`] if they have the same number of
 /// columns, their columns have the same types, and their columns nullability is less or equally
-/// restrictive in `source_schema`. Otherwise [`False`] is returned.
+/// restrictive in `source_schema`. Otherwise [`false`] is returned.
 fn schemas_are_compatible(source_schema: &Schema, target_schema: &Schema) -> bool {
     let source_fields = source_schema.fields();
     let target_fields = target_schema.fields();
