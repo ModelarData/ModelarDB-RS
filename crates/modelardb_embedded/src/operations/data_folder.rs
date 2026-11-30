@@ -2681,32 +2681,26 @@ mod tests {
         .unwrap()
     }
 
-    fn time_series_table_schema() -> Schema {
-        Schema::new(vec![
-            Field::new("timestamp", ArrowTimestamp::DATA_TYPE, false),
-            Field::new("tag_1", DataType::Utf8View, false),
-            Field::new("tag_2", DataType::Utf8View, false),
-            Field::new("field_1", ArrowValue::DATA_TYPE, false),
-            Field::new("field_2", ArrowValue::DATA_TYPE, false),
-        ])
+    /// Return `record_batch` after applying the error bounds of the table in [`table::TABLE_SQL`].
+    fn apply_error_bounds(record_batch: RecordBatch) -> RecordBatch {
+        modelardb_compression::apply_error_bounds(&table::table_metadata(), record_batch).unwrap()
     }
 
-    async fn create_data_folder_with_time_series_table_with_generated_column()
-    -> (TempDir, DataFolder) {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let mut data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
+    /// Return the SQL that selects the stored columns of the table with `table_name`.
+    fn stored_columns_sql(table_name: &str) -> String {
+        format!("SELECT timestamp, absolute_value, relative_value FROM {table_name}")
+    }
 
-        let generated_columns = vec![("generated".to_owned(), "field_1 + field_2".to_owned())];
-        let table_type = TableType::TimeSeriesTable(
-            time_series_table_with_generated_column_schema(),
-            HashMap::new(),
-            generated_columns.into_iter().collect(),
-        );
+    /// Return the stored columns of the table with `table_name` in `data_folder`.
+    async fn read_stored_columns(data_folder: &mut DataFolder, table_name: &str) -> RecordBatch {
+        let sql = format!("{} ORDER BY timestamp", stored_columns_sql(table_name));
+        data_folder_read(data_folder, &sql).await.unwrap()
+    }
 
-        data_folder
-            .create(TIME_SERIES_TABLE_WITH_GENERATED_COLUMN_NAME, table_type)
-            .await
-            .unwrap();
+    async fn data_folder_read(data_folder: &mut DataFolder, sql: &str) -> Result<RecordBatch> {
+        let record_batch_stream = data_folder.read(sql).await?;
+        record_batch_stream_to_record_batch(record_batch_stream).await
+    }
 
         (temp_dir, data_folder)
     }
