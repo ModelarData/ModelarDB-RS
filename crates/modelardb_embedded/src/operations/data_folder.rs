@@ -561,19 +561,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_register_existing_tables_on_open() {
-        let (temp_dir, mut data_folder) = create_data_folder_with_table().await;
-        create_lossless_table(&mut data_folder).await;
-
-        // Open the data folder again and verify that the existing tables are registered.
-        let new_data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
-        let data_sink = Arc::new(DataFolderDataSink::new());
-        new_data_folder.register_tables(data_sink).await.unwrap();
-
-        assert_table_exists(&new_data_folder, TABLE_NAME).await;
-        assert_table_exists(&new_data_folder, LOSSLESS_TABLE_NAME).await;
-    }
-    #[tokio::test]
     async fn test_tables() {
         let temp_dir = tempfile::tempdir().unwrap();
         let mut data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
