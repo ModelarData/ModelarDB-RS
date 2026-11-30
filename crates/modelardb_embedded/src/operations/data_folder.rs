@@ -153,18 +153,8 @@ impl Operations for DataFolder {
     /// Returns the schema of the table with the name in `table_name`. If the table does not exist,
     /// [`ModelarDbEmbeddedError`] is returned.
     async fn schema(&mut self, table_name: &str) -> Result<Schema> {
-        if let Some(time_series_table_metadata) = self
-            .time_series_table_metadata_for_registered_time_series_table(table_name)
-            .await
-        {
-            Ok((*time_series_table_metadata.query_schema).to_owned())
-        } else if let Some(normal_table_schema) = self.normal_table_schema(table_name).await {
-            Ok((*normal_table_schema).clone())
-        } else {
-            Err(ModelarDbEmbeddedError::InvalidArgument(format!(
-                "{table_name} is not a table."
-            )))
-        }
+        let table_metadata = registered_table_metadata(self, table_name).await?;
+        Ok((*table_metadata.query_schema).clone())
     }
 
     /// Writes the data in `uncompressed_data` to the table with the table name in `table_name`. If
