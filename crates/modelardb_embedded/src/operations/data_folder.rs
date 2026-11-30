@@ -382,7 +382,7 @@ mod tests {
 
     use arrow::compute::kernels::numeric;
     use arrow::datatypes::{ArrowPrimitiveType, DataType, Field};
-    use modelardb_test::table::{self, TABLE_NAME};
+    use modelardb_test::table::{self, TABLE_NAME, files_in_table_folder};
     use modelardb_types::types::{ArrowTimestamp, ArrowValue, TimestampArray, ValueArray};
     use tempfile::TempDir;
 
@@ -1009,13 +1009,12 @@ mod tests {
         data_folder.truncate(TABLE_NAME).await.unwrap();
 
         // The stale Apache Parquet file should still exist on disk alongside the _delta_log folder.
-        let table_path = temp_dir.path().join("tables").join(TABLE_NAME);
-        assert_eq!(std::fs::read_dir(&table_path).unwrap().count(), 2);
+        assert_eq!(files_in_table_folder(&temp_dir).len(), 2);
 
         data_folder.vacuum(TABLE_NAME, Some(0)).await.unwrap();
 
         // Only the _delta_log folder should remain.
-        assert_eq!(std::fs::read_dir(&table_path).unwrap().count(), 1);
+        assert_eq!(files_in_table_folder(&temp_dir), vec!["_delta_log"]);
     }
 
     #[tokio::test]

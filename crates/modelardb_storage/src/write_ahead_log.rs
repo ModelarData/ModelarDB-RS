@@ -732,10 +732,10 @@ fn read_batches_from_path(path: &Path) -> Result<Vec<RecordBatch>> {
 mod tests {
     use super::*;
 
-    use modelardb_test::table::{self, TABLE_NAME};
+    use modelardb_test::table::{self, TABLE_NAME, files_in_table_folder};
     use tempfile::TempDir;
 
-    use crate::test::{ROW_COUNT, create_data_folder_with_table, files_in_table_folder};
+    use crate::test::{ROW_COUNT, create_data_folder_with_table};
 
     const SEGMENT_SIZE_THRESHOLD_IN_BYTES: u64 = 64 * 1024; // 64 KiB.
 

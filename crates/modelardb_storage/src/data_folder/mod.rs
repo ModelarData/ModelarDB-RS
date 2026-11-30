@@ -959,12 +959,11 @@ mod tests {
 
     use arrow::compute;
     use arrow::datatypes::ArrowPrimitiveType;
-    use modelardb_test::table::{self, NoOpDataSink, TABLE_NAME};
+    use modelardb_test::table::{self, NoOpDataSink, TABLE_NAME, files_in_table_folder};
     use modelardb_types::types::ArrowTimestamp;
 
     use crate::test::{
-        ROW_COUNT, create_data_folder_with_table, file_paths, files_in_table_folder, row_count,
-        write_record_batch,
+        ROW_COUNT, create_data_folder_with_table, file_paths, row_count, write_record_batch,
     };
 
     // Tests for DataFolder.

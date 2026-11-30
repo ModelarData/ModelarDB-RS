@@ -81,12 +81,3 @@ pub(crate) async fn row_count(data_folder: &DataFolder) -> usize {
     let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
     batches.iter().map(|batch| batch.num_rows()).sum()
 }
-
-/// Return the names of the files and folders in the folder of the table created by
-/// [`table::TABLE_SQL`] in the data folder in `temp_dir`.
-pub(crate) fn files_in_table_folder(temp_dir: &TempDir) -> Vec<String> {
-    std::fs::read_dir(temp_dir.path().join("tables").join(TABLE_NAME))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect()
-}

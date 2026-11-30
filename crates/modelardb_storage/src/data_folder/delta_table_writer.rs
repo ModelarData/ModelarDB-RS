@@ -233,7 +233,7 @@ mod tests {
     use arrow::array::{Float32Array, StringViewArray, TimestampMicrosecondArray};
     use arrow::datatypes::{ArrowPrimitiveType, DataType, Field, Schema};
     use futures::TryStreamExt;
-    use modelardb_test::table::{self, TABLE_NAME};
+    use modelardb_test::table::{self, TABLE_NAME, files_in_table_folder};
     use modelardb_types::types::{
         ArrowTimestamp, ArrowValue, ColumnMetadata, ErrorBound, TableMetadata,
     };
@@ -242,7 +242,7 @@ mod tests {
 
     use crate::test::{
         ROW_COUNT, create_data_folder_with_table, create_data_folder_with_table_metadata,
-        file_paths, files_in_table_folder, row_count, write_record_batch,
+        file_paths, row_count, write_record_batch,
     };
 
     // Tests for DeltaTableWriter.

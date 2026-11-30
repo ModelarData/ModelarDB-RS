@@ -33,6 +33,7 @@ use modelardb_types::types::{
     ArrowTimestamp, ArrowValue, ColumnMetadata, ErrorBound, GeneratedColumn, TableMetadata,
     Timestamp, TimestampArray, Value, ValueArray,
 };
+use tempfile::TempDir;
 
 /// SQL to create a table with a timestamp column, a column with an absolute error bound, a
 /// generated column, and a column with a relative error bound. The table has the metadata returned
@@ -127,4 +128,13 @@ pub fn table_record_batch(row_count: usize) -> RecordBatch {
         ],
     )
     .unwrap()
+}
+
+/// Return the names of the files and folders in the folder of the table created by [`TABLE_SQL`]
+/// in the data folder in `temp_dir`.
+pub fn files_in_table_folder(temp_dir: &TempDir) -> Vec<String> {
+    std::fs::read_dir(temp_dir.path().join("tables").join(TABLE_NAME))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect()
 }
