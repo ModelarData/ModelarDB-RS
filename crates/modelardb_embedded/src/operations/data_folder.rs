@@ -726,322 +726,112 @@ mod tests {
         );
     }
 
+    // Tests for copy().
     #[tokio::test]
-    async fn test_read_time_series_table_from_time_series_table_with_timestamps() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_time_series_table().await;
+    async fn test_copy() {
+        let (_temp_dir, mut source) = create_data_folder_with_table().await;
+        let (_temp_dir, mut target) = create_data_folder_with_table().await;
 
-        data_folder
-            .write(TIME_SERIES_TABLE_NAME, time_series_table_data())
+        source
+            .write(TABLE_NAME, stored_record_batch())
             .await
             .unwrap();
 
-        let actual_result = data_folder_read_time_series_table(
-            &mut data_folder,
-            TIME_SERIES_TABLE_NAME,
-            &[],
-            &[],
-            Some("1970-01-01T00:00:00.000150"),
-            Some("1970-01-01T00:00:00.000250"),
-            HashMap::new(),
-        )
-        .await
-        .unwrap();
+        source
+            .copy(&stored_columns_sql(TABLE_NAME), &mut target, TABLE_NAME)
+            .await
+            .unwrap();
 
-        // The timestamp filter use parallel streams, so the order of the rows is not deterministic.
+        // The data is copied like a normal write, so the error bounds of the target table are
+        // applied to the data again.
         assert_eq!(
-            sort_by_tags_and_timestamp(&actual_result),
-            time_series_table_data().slice(2, 2)
+            read_stored_columns(&mut target, TABLE_NAME).await,
+            apply_error_bounds(apply_error_bounds(stored_record_batch()))
+        );
+
+        // The data in the source table is not changed.
+        assert_eq!(
+            read_stored_columns(&mut source, TABLE_NAME).await,
+            apply_error_bounds(stored_record_batch())
         );
     }
 
     #[tokio::test]
-    async fn test_read_time_series_table_from_time_series_table_with_invalid_timestamps() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_time_series_table().await;
+    async fn test_copy_empty_result() {
+        let (_temp_dir, mut source) = create_data_folder_with_table().await;
+        let (_temp_dir, mut target) = create_data_folder_with_table().await;
 
-        data_folder
-            .write(TIME_SERIES_TABLE_NAME, time_series_table_data())
+        source
+            .copy(&stored_columns_sql(TABLE_NAME), &mut target, TABLE_NAME)
             .await
             .unwrap();
 
-        let invalid_start_time = "01/01/1970T00:00:00.000150";
-        let result = data_folder_read_time_series_table(
-            &mut data_folder,
-            TIME_SERIES_TABLE_NAME,
-            &[],
-            &[],
-            Some(invalid_start_time),
-            Some("01/01/1970T00:00:00.000250"),
-            HashMap::new(),
-        )
-        .await;
+        assert_eq!(active_file_count(&target, TABLE_NAME).await, 0);
+    }
+
+    #[tokio::test]
+    async fn test_copy_with_generated_column() {
+        let (_temp_dir, mut source) = create_data_folder_with_table().await;
+        let (_temp_dir, mut target) = create_data_folder_with_table().await;
+
+        source
+            .write(TABLE_NAME, stored_record_batch())
+            .await
+            .unwrap();
+
+        // Generated columns are computed, so they cannot be written to the target table.
+        let sql = format!("SELECT * FROM {TABLE_NAME}");
+        let result = source.copy(&sql, &mut target, TABLE_NAME).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
             format!(
-                "DataFusion Error: Optimizer rule 'simplify_expressions' failed\ncaused by\nArrow error: \
-                 Parser error: Error parsing timestamp from '{invalid_start_time}': error parsing date"
+                "Invalid Argument Error: The data does not match the schema of the table \
+                 '{TABLE_NAME}'."
             )
         );
+        assert_eq!(active_file_count(&target, TABLE_NAME).await, 0);
     }
 
     #[tokio::test]
-    async fn test_read_time_series_table_from_time_series_table_with_tags() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_time_series_table().await;
-
-        data_folder
-            .write(TIME_SERIES_TABLE_NAME, time_series_table_data())
-            .await
-            .unwrap();
-
-        let mut tags = HashMap::new();
-        tags.insert("tag_1".to_owned(), "tag_x".to_owned());
-        tags.insert("tag_2".to_owned(), "tag_a".to_owned());
-
-        let actual_result = data_folder_read_time_series_table(
-            &mut data_folder,
-            TIME_SERIES_TABLE_NAME,
-            &[],
-            &[],
-            None,
-            None,
-            tags,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(actual_result, sorted_time_series_table_data().slice(0, 3));
-    }
-
-    #[tokio::test]
-    async fn test_read_time_series_table_from_time_series_table_with_invalid_tag() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_time_series_table().await;
-
-        let mut tags = HashMap::new();
-        tags.insert(INVALID_COLUMN_NAME.to_owned(), "tag_x".to_owned());
-
-        let result = data_folder_read_time_series_table(
-            &mut data_folder,
-            TIME_SERIES_TABLE_NAME,
-            &[],
-            &[],
-            None,
-            None,
-            tags,
-        )
-        .await;
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!(
-                "DataFusion Error: Schema error: No field named {INVALID_COLUMN_NAME}.\nValid fields are {}.",
-                time_series_table_columns()
-            )
-        );
-    }
-
-    fn time_series_table_columns() -> String {
-        time_series_table_schema()
-            .fields()
-            .iter()
-            .map(|field| format!("{TIME_SERIES_TABLE_NAME}.{}", field.name()))
-            .collect::<Vec<String>>()
-            .join(", ")
-    }
-
-    #[tokio::test]
-    async fn test_read_time_series_table_from_time_series_table_with_generated_column() {
-        let (_temp_dir, mut data_folder) =
-            create_data_folder_with_time_series_table_with_generated_column().await;
-
-        data_folder
-            .write(
-                TIME_SERIES_TABLE_WITH_GENERATED_COLUMN_NAME,
-                time_series_table_data(),
-            )
-            .await
-            .unwrap();
-
-        let actual_result = data_folder_read_time_series_table(
-            &mut data_folder,
-            TIME_SERIES_TABLE_WITH_GENERATED_COLUMN_NAME,
-            &[],
-            &[],
-            None,
-            None,
-            HashMap::new(),
-        )
-        .await
-        .unwrap();
-
-        assert_generated_column_result_eq(actual_result, sorted_time_series_table_data());
-    }
-
-    async fn data_folder_read_time_series_table(
-        data_folder: &mut DataFolder,
-        table_name: &str,
-        columns: &[(String, Aggregate)],
-        group_by: &[String],
-        maybe_start_time: Option<&str>,
-        maybe_end_time: Option<&str>,
-        tags: HashMap<String, String>,
-    ) -> Result<RecordBatch> {
-        let record_batch_stream = data_folder
-            .read_time_series_table(
-                table_name,
-                columns,
-                group_by,
-                maybe_start_time,
-                maybe_end_time,
-                tags,
-            )
-            .await?;
-
-        record_batch_stream_to_record_batch(record_batch_stream).await
-    }
-
-    #[tokio::test]
-    async fn test_copy_time_series_table_from_normal_table_to_time_series_table() {
-        let (_temp_dir, mut source) = create_data_folder_with_normal_table().await;
-        let (_temp_dir, target) = create_data_folder_with_time_series_table().await;
+    async fn test_copy_to_missing_table() {
+        let (_temp_dir, mut source) = create_data_folder_with_table().await;
+        let (_temp_dir, mut target) = create_data_folder_with_table().await;
 
         source
-            .write(NORMAL_TABLE_NAME, normal_table_data())
+            .write(TABLE_NAME, stored_record_batch())
             .await
             .unwrap();
 
         let result = source
-            .copy_time_series_table(
-                NORMAL_TABLE_NAME,
-                &target,
-                TIME_SERIES_TABLE_NAME,
-                None,
-                None,
-                HashMap::new(),
-            )
-            .await;
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!("Invalid Argument Error: {NORMAL_TABLE_NAME} is not a time series table.")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_copy_time_series_table_from_time_series_table_to_normal_table() {
-        let (_temp_dir, mut source) = create_data_folder_with_time_series_table().await;
-        let (_temp_dir, target) = create_data_folder_with_normal_table().await;
-
-        source
-            .write(TIME_SERIES_TABLE_NAME, time_series_table_data())
-            .await
-            .unwrap();
-
-        let result = source
-            .copy_time_series_table(
-                TIME_SERIES_TABLE_NAME,
-                &target,
-                NORMAL_TABLE_NAME,
-                None,
-                None,
-                HashMap::new(),
-            )
-            .await;
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!("Invalid Argument Error: {NORMAL_TABLE_NAME} is not a time series table.")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_copy_time_series_table_from_missing_table() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let source = DataFolder::open_local(temp_dir.path()).await.unwrap();
-
-        let (_temp_dir, target) = create_data_folder_with_time_series_table().await;
-
-        let result = source
-            .copy_time_series_table(
+            .copy(
+                &stored_columns_sql(TABLE_NAME),
+                &mut target,
                 MISSING_TABLE_NAME,
-                &target,
-                TIME_SERIES_TABLE_NAME,
-                None,
-                None,
-                HashMap::new(),
             )
             .await;
 
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!("Invalid Argument Error: {MISSING_TABLE_NAME} is not a time series table.")
-        );
+        assert_eq!(result.unwrap_err().to_string(), missing_table_error());
     }
 
     #[tokio::test]
-    async fn test_copy_time_series_table_from_time_series_table_to_missing_table() {
-        let (_temp_dir, mut source) = create_data_folder_with_time_series_table().await;
-
-        let temp_dir = tempfile::tempdir().unwrap();
-        let target = DataFolder::open_local(temp_dir.path()).await.unwrap();
-
-        source
-            .write(TIME_SERIES_TABLE_NAME, time_series_table_data())
-            .await
-            .unwrap();
+    async fn test_copy_from_missing_table() {
+        let (_temp_dir, mut source) = create_data_folder_with_table().await;
+        let (_temp_dir, mut target) = create_data_folder_with_table().await;
 
         let result = source
-            .copy_time_series_table(
-                TIME_SERIES_TABLE_NAME,
-                &target,
-                MISSING_TABLE_NAME,
-                None,
-                None,
-                HashMap::new(),
-            )
-            .await;
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!("Invalid Argument Error: {MISSING_TABLE_NAME} is not a time series table.")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_copy_time_series_table_from_time_series_table_to_time_series_table_with_invalid_schema()
-     {
-        let (_temp_dir, mut source) = create_data_folder_with_time_series_table().await;
-
-        source
-            .write(TIME_SERIES_TABLE_NAME, time_series_table_data())
-            .await
-            .unwrap();
-
-        let temp_dir = tempfile::tempdir().unwrap();
-        let mut target = DataFolder::open_local(temp_dir.path()).await.unwrap();
-
-        let table_type =
-            TableType::TimeSeriesTable(invalid_table_schema(), HashMap::new(), HashMap::new());
-        target
-            .create(TIME_SERIES_TABLE_NAME, table_type)
-            .await
-            .unwrap();
-
-        let result = source
-            .copy_time_series_table(
-                TIME_SERIES_TABLE_NAME,
-                &target,
-                TIME_SERIES_TABLE_NAME,
-                None,
-                None,
-                HashMap::new(),
+            .copy(
+                &stored_columns_sql(MISSING_TABLE_NAME),
+                &mut target,
+                TABLE_NAME,
             )
             .await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
             format!(
-                "Invalid Argument Error: The schema of {TIME_SERIES_TABLE_NAME} \
-                does not match the schema of {TIME_SERIES_TABLE_NAME}."
+                "DataFusion Error: Error during planning: \
+                table 'datafusion.public.{MISSING_TABLE_NAME}' not found"
             )
         );
     }
