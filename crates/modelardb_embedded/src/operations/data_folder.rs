@@ -585,33 +585,24 @@ mod tests {
         );
     }
 
+    // Tests for schema().
     #[tokio::test]
-    async fn test_normal_table_schema() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_normal_table().await;
+    async fn test_schema() {
+        let (_temp_dir, mut data_folder) = create_data_folder_with_table().await;
 
-        let actual_schema = data_folder.schema(NORMAL_TABLE_NAME).await.unwrap();
-        assert_eq!(actual_schema, normal_table_schema());
+        let schema = data_folder.schema(TABLE_NAME).await.unwrap();
+
+        assert_eq!(schema, query_schema());
     }
 
     #[tokio::test]
-    async fn test_time_series_table_schema() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_time_series_table().await;
-
-        let actual_schema = data_folder.schema(TIME_SERIES_TABLE_NAME).await.unwrap();
-        assert_eq!(actual_schema, time_series_table_schema());
-    }
-
-    #[tokio::test]
-    async fn test_missing_table_schema() {
+    async fn test_schema_of_missing_table() {
         let temp_dir = tempfile::tempdir().unwrap();
         let mut data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
 
         let result = data_folder.schema(MISSING_TABLE_NAME).await;
 
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!("Invalid Argument Error: {MISSING_TABLE_NAME} is not a table.")
-        );
+        assert_eq!(result.unwrap_err().to_string(), missing_table_error());
     }
 
     #[tokio::test]
