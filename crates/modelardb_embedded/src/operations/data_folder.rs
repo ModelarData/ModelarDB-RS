@@ -63,14 +63,14 @@ impl Default for DataFolderDataSink {
 
 #[async_trait]
 impl DataSink for DataFolderDataSink {
-    /// Return the [`DataSink's`](DataSink) schema.
-    fn schema(&self) -> &Arc<Schema> {
-        &self.schema
-    }
-
     /// Return [`None`] as the [`DataSink`] collects no metrics.
     fn metrics(&self) -> Option<MetricsSet> {
         None
+    }
+
+    /// Return the [`DataSink's`](DataSink) schema.
+    fn schema(&self) -> &Arc<Schema> {
+        &self.schema
     }
 
     /// Return a [`DataFusionError`] as INSERT is not supported.
