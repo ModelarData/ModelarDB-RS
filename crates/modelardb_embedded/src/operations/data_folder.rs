@@ -13,7 +13,9 @@
  * limitations under the License.
  */
 
-//! Operations for reading from and writing to ModelarDB data folders.
+//! Operations for reading from and writing to ModelarDB data folders. The operations only know the
+//! tables that existed when the data folder was opened and the tables created through it, so a
+//! table created by another process afterward is not known until the data folder is opened again.
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
