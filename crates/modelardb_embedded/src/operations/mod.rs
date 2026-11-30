@@ -111,7 +111,7 @@ pub trait Operations: Sync + Send {
     async fn r#move(
         &mut self,
         source_table_name: &str,
-        target: &dyn Operations,
+        target: &mut dyn Operations,
         target_table_name: &str,
     ) -> Result<()>;
 
