@@ -393,267 +393,163 @@ mod tests {
     // change them when they are written.
     const VALUES: [f32; 3] = [100.12346, -37.65432, 2500.9875];
 
+    // Tests for create().
     #[tokio::test]
-    async fn test_create_normal_table() {
-        let (_temp_dir, data_folder) = create_data_folder_with_normal_table().await;
-        assert_normal_table_exists(&data_folder, NORMAL_TABLE_NAME, normal_table_schema()).await;
-    }
+    async fn test_create_table() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
-    #[tokio::test]
-    async fn test_register_existing_normal_tables_on_open() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let mut data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
-
-        data_folder
-            .create(
-                "normal_table_1",
-                TableType::NormalTable(normal_table_schema()),
-            )
-            .await
-            .unwrap();
-
-        data_folder
-            .create(
-                "normal_table_2",
-                TableType::NormalTable(normal_table_schema()),
-            )
-            .await
-            .unwrap();
-
-        // Create a new data folder and verify that the existing normal tables are registered.
-        let new_data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
-        let data_sink = Arc::new(DataFolderDataSink::new());
-        new_data_folder.register_tables(data_sink).await.unwrap();
-        assert!(
-            new_data_folder
-                .session_context()
-                .table_exist("normal_table_1")
-                .unwrap()
-        );
-        assert!(
-            new_data_folder
-                .session_context()
-                .table_exist("normal_table_2")
-                .unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_create_normal_table_with_empty_schema() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let mut data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
-
-        let result = data_folder
-            .create(NORMAL_TABLE_NAME, TableType::NormalTable(Schema::empty()))
-            .await;
-
+        assert_table_exists(&data_folder, TABLE_NAME).await;
         assert_eq!(
-            result.unwrap_err().to_string(),
-            "ModelarDB Storage Error: Delta Lake Error: Generic error: \
-            At least one column must be defined to create a table."
+            *registered_table_metadata(&data_folder, TABLE_NAME)
+                .await
+                .unwrap(),
+            table::table_metadata()
         );
     }
 
     #[tokio::test]
-    async fn test_create_existing_normal_table() {
+    async fn test_create_table_with_strings_and_binaries() {
         let temp_dir = tempfile::tempdir().unwrap();
         let mut data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
 
-        let result = data_folder
-            .create(
-                NORMAL_TABLE_NAME,
-                TableType::NormalTable(normal_table_schema()),
-            )
-            .await;
-        assert!(result.is_ok());
-
-        let result = data_folder
-            .create(
-                NORMAL_TABLE_NAME,
-                TableType::NormalTable(normal_table_schema()),
-            )
-            .await;
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "ModelarDB Storage Error: Delta Lake Error: Generic error: \
-            A Delta Lake table already exists at that location."
-        );
-    }
-
-    #[tokio::test]
-    async fn test_create_time_series_table() {
-        let (_temp_dir, data_folder) = create_data_folder_with_time_series_table().await;
-        assert_time_series_table_exists(
-            &data_folder,
-            TIME_SERIES_TABLE_NAME,
-            time_series_table_schema(),
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn test_create_time_series_table_with_error_bounds() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let mut data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
-
-        let error_bounds = HashMap::from([
-            (
-                "field_1".to_owned(),
-                ErrorBound::try_new_absolute(1.0).unwrap(),
-            ),
-            (
-                "field_2".to_owned(),
-                ErrorBound::try_new_relative(5.0).unwrap(),
-            ),
+        let schema = Schema::new(vec![
+            Field::new("timestamp", ArrowTimestamp::DATA_TYPE, true),
+            Field::new("utf8", DataType::Utf8, true),
+            Field::new("large_utf8", DataType::LargeUtf8, true),
+            Field::new("binary", DataType::Binary, true),
+            Field::new("large_binary", DataType::LargeBinary, true),
         ]);
 
-        let table_type =
-            TableType::TimeSeriesTable(time_series_table_schema(), error_bounds, HashMap::new());
         data_folder
-            .create(TIME_SERIES_TABLE_NAME, table_type)
+            .create(TABLE_NAME, schema, HashMap::new(), HashMap::new())
             .await
             .unwrap();
 
-        let time_series_table_metadata = assert_time_series_table_exists(
-            &data_folder,
-            TIME_SERIES_TABLE_NAME,
-            time_series_table_schema(),
-        )
-        .await;
-
-        let error_bound_values: Vec<f32> = time_series_table_metadata
-            .error_bounds
+        // Strings and binaries use view types since Delta Lake writes and returns view types.
+        let schema = data_folder.schema(TABLE_NAME).await.unwrap();
+        let data_types: Vec<&DataType> = schema
+            .fields()
             .iter()
-            .map(|error_bound| match error_bound {
-                ErrorBound::Absolute(value) => *value,
-                ErrorBound::Relative(value) => -*value,
-                ErrorBound::Lossless => 0.0,
-            })
+            .map(|field| field.data_type())
             .collect();
 
-        assert_eq!(error_bound_values, vec![0.0, 0.0, 0.0, 1.0, -5.0]);
-    }
-
-    #[tokio::test]
-    async fn test_create_time_series_table_with_generated_columns() {
-        let (_temp_dir, data_folder) =
-            create_data_folder_with_time_series_table_with_generated_column().await;
-
-        let mut time_series_table_metadata = assert_time_series_table_exists(
-            &data_folder,
-            TIME_SERIES_TABLE_WITH_GENERATED_COLUMN_NAME,
-            time_series_table_with_generated_column_schema(),
-        )
-        .await;
-
-        let expected_generated_column = GeneratedColumn {
-            expr: col("field_1") + col("field_2"),
-            source_columns: vec![3, 4],
-        };
-
-        let mut actual_generated_column = time_series_table_metadata
-            .generated_columns
-            .pop()
-            .unwrap()
-            .unwrap();
-
-        // Sort the source columns to ensure that the order is consistent.
-        actual_generated_column.source_columns.sort();
-        assert_eq!(actual_generated_column, expected_generated_column);
-    }
-
-    #[tokio::test]
-    async fn test_register_existing_time_series_tables_on_open() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let mut data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
-
-        data_folder
-            .create(
-                "time_series_table_1",
-                TableType::TimeSeriesTable(
-                    time_series_table_schema(),
-                    HashMap::new(),
-                    HashMap::new(),
-                ),
-            )
-            .await
-            .unwrap();
-
-        data_folder
-            .create(
-                "time_series_table_2",
-                TableType::TimeSeriesTable(
-                    time_series_table_schema(),
-                    HashMap::new(),
-                    HashMap::new(),
-                ),
-            )
-            .await
-            .unwrap();
-
-        // Create a new data folder and verify that the existing time series tables are registered.
-        let new_data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
-        let data_sink = Arc::new(DataFolderDataSink::new());
-        new_data_folder.register_tables(data_sink).await.unwrap();
-        assert!(
-            new_data_folder
-                .session_context()
-                .table_exist("time_series_table_1")
-                .unwrap()
-        );
-        assert!(
-            new_data_folder
-                .session_context()
-                .table_exist("time_series_table_2")
-                .unwrap()
+        assert_eq!(
+            data_types,
+            vec![
+                &ArrowTimestamp::DATA_TYPE,
+                &DataType::Utf8View,
+                &DataType::Utf8View,
+                &DataType::BinaryView,
+                &DataType::BinaryView
+            ]
         );
     }
 
     #[tokio::test]
-    async fn test_create_time_series_table_with_empty_schema() {
+    async fn test_create_table_with_error_bound_and_generated_column_for_same_column() {
         let temp_dir = tempfile::tempdir().unwrap();
         let mut data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
+
+        let mut error_bounds = error_bounds();
+        error_bounds.insert(
+            "generated_value".to_owned(),
+            ErrorBound::try_new_absolute(1.0).unwrap(),
+        );
 
         let result = data_folder
             .create(
-                TIME_SERIES_TABLE_NAME,
-                TableType::TimeSeriesTable(Schema::empty(), HashMap::new(), HashMap::new()),
+                TABLE_NAME,
+                query_schema(),
+                error_bounds,
+                generated_columns(),
             )
             .await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "ModelarDB Types Error: Invalid Argument Error: \
-            There needs to be exactly one timestamp column."
+            "Invalid Argument Error: The column 'generated_value' cannot have both an error bound \
+             and a generated column expression."
         );
     }
 
     #[tokio::test]
-    async fn test_create_existing_time_series_table() {
+    async fn test_create_table_with_columns_not_in_schema() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
+
+        let mut error_bounds = error_bounds();
+        error_bounds.insert(
+            "missing_value".to_owned(),
+            ErrorBound::try_new_absolute(1.0).unwrap(),
+        );
+
+        let mut generated_columns = generated_columns();
+        generated_columns.insert("missing_generated_value".to_owned(), "1.0".to_owned());
+
+        let result = data_folder
+            .create(TABLE_NAME, query_schema(), error_bounds, generated_columns)
+            .await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Invalid Argument Error: The schema does not contain 'missing_generated_value', \
+             'missing_value'."
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_table_with_invalid_generated_column() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
+
+        let generated_columns = HashMap::from([(
+            "generated_value".to_owned(),
+            "absolute_value + missing_value".to_owned(),
+        )]);
+
+        let result = data_folder
+            .create(
+                TABLE_NAME,
+                query_schema(),
+                error_bounds(),
+                generated_columns,
+            )
+            .await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "ModelarDB Storage Error: DataFusion Error: Schema error: No field named missing_value. \
+             Did you mean 'absolute_value'?\nValid fields are timestamp, absolute_value, \
+             generated_value, relative_value."
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_table_with_empty_schema() {
         let temp_dir = tempfile::tempdir().unwrap();
         let mut data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
 
         let result = data_folder
-            .create(
-                TIME_SERIES_TABLE_NAME,
-                TableType::TimeSeriesTable(
-                    time_series_table_schema(),
-                    HashMap::new(),
-                    HashMap::new(),
-                ),
-            )
+            .create(TABLE_NAME, Schema::empty(), HashMap::new(), HashMap::new())
             .await;
-        assert!(result.is_ok());
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "ModelarDB Types Error: Invalid Argument Error: There needs to be at least one stored \
+             column."
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_existing_table() {
+        let (_temp_dir, mut data_folder) = create_data_folder_with_table().await;
 
         let result = data_folder
             .create(
-                TIME_SERIES_TABLE_NAME,
-                TableType::TimeSeriesTable(
-                    time_series_table_schema(),
-                    HashMap::new(),
-                    HashMap::new(),
-                ),
+                TABLE_NAME,
+                query_schema(),
+                error_bounds(),
+                generated_columns(),
             )
             .await;
 
@@ -664,6 +560,19 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_register_existing_tables_on_open() {
+        let (temp_dir, mut data_folder) = create_data_folder_with_table().await;
+        create_lossless_table(&mut data_folder).await;
+
+        // Open the data folder again and verify that the existing tables are registered.
+        let new_data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
+        let data_sink = Arc::new(DataFolderDataSink::new());
+        new_data_folder.register_tables(data_sink).await.unwrap();
+
+        assert_table_exists(&new_data_folder, TABLE_NAME).await;
+        assert_table_exists(&new_data_folder, LOSSLESS_TABLE_NAME).await;
+    }
     #[tokio::test]
     async fn test_tables() {
         let temp_dir = tempfile::tempdir().unwrap();
