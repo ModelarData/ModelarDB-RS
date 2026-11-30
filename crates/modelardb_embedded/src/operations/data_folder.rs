@@ -16,29 +16,28 @@
 //! Operations for reading from and writing to ModelarDB data folders.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::pin::Pin;
 use std::result::Result as StdResult;
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
+use arrow::compute;
 use arrow::datatypes::Schema;
 use async_trait::async_trait;
 use datafusion::datasource::sink::DataSink;
 use datafusion::error::DataFusionError;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::metrics::MetricsSet;
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType, common};
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType};
 use futures::TryStreamExt;
 use modelardb_storage::data_folder::DataFolder;
+use modelardb_types::types::{ErrorBound, TableMetadata};
 
 use crate::error::{ModelarDbEmbeddedError, Result};
-use crate::operations::{
-    ModelarDBType, Operations, generate_read_time_series_table_sql,
-    try_new_time_series_table_metadata,
-};
-use crate::{Aggregate, TableType};
+use crate::operations::{ModelarDBType, Operations, try_new_table_metadata};
+use crate::record_batch_stream_to_record_batch;
 
 /// [`DataSink`] that rejects INSERT statements passed to [`DataFolder::read()`].
 pub struct DataFolderDataSink {
@@ -113,45 +112,34 @@ impl Operations for DataFolder {
         Ok(ModelarDBType::DataFolder)
     }
 
-    /// Creates a table with the name in `table_name` and the information in `table_type`. If the
-    /// table could not be created or registered with Apache DataFusion, [`ModelarDbEmbeddedError`]
-    /// is returned.
-    async fn create(&mut self, table_name: &str, table_type: TableType) -> Result<()> {
-        match table_type {
-            TableType::NormalTable(schema) => {
-                let delta_table = self.create_normal_table(table_name, &schema).await?;
-                let data_sink = Arc::new(DataFolderDataSink::new());
+    /// Creates a table with the name in `table_name`, the columns in `schema`, the error bounds in
+    /// `error_bounds`, and the generated column expressions in `generated_columns`. If the metadata
+    /// of the table is invalid or the table could not be created or registered with Apache
+    /// DataFusion, [`ModelarDbEmbeddedError`] is returned.
+    async fn create(
+        &mut self,
+        table_name: &str,
+        schema: Schema,
+        error_bounds: HashMap<String, ErrorBound>,
+        generated_columns: HashMap<String, String>,
+    ) -> Result<()> {
+        let table_metadata = Arc::new(try_new_table_metadata(
+            table_name,
+            schema,
+            error_bounds,
+            generated_columns,
+        )?);
 
-                modelardb_storage::register_normal_table(
-                    self.session_context(),
-                    table_name,
-                    delta_table,
-                    data_sink.clone(),
-                )
-                .await?;
-            }
-            TableType::TimeSeriesTable(schema, error_bounds, generated_columns) => {
-                let time_series_table_metadata = Arc::new(try_new_time_series_table_metadata(
-                    table_name,
-                    schema,
-                    error_bounds,
-                    generated_columns,
-                )?);
+        let delta_table = self.create_table(&table_metadata).await?;
+        let data_sink = Arc::new(DataFolderDataSink::new());
 
-                let delta_table = self
-                    .create_time_series_table(&time_series_table_metadata)
-                    .await?;
-
-                let data_sink = Arc::new(DataFolderDataSink::new());
-
-                modelardb_storage::register_time_series_table(
-                    self.session_context(),
-                    delta_table,
-                    time_series_table_metadata,
-                    data_sink.clone(),
-                )?
-            }
-        }
+        modelardb_storage::register_table(
+            self.session_context(),
+            delta_table,
+            table_metadata,
+            data_sink,
+        )
+        .await?;
 
         Ok(())
     }
