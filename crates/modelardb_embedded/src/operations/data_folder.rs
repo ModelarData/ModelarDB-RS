@@ -238,43 +238,6 @@ impl Operations for DataFolder {
         }
     }
 
-    /// Reads data from the time series table with the table name in `table_name` and returns it as a
-    /// [`RecordBatchStream`]. The remaining parameters optionally specify which subset of the data
-    /// to read. If the table is not a time series table or the data could not be read,
-    /// [`ModelarDbEmbeddedError`] is returned.
-    async fn read_time_series_table(
-        &mut self,
-        table_name: &str,
-        columns: &[(String, Aggregate)],
-        group_by: &[String],
-        maybe_start_time: Option<&str>,
-        maybe_end_time: Option<&str>,
-        tags: HashMap<String, String>,
-    ) -> Result<Pin<Box<dyn RecordBatchStream + Send>>> {
-        // DataFolder.read() interface is designed for time series tables.
-        let time_series_table_medata = if let Some(time_series_table_metadata) = self
-            .time_series_table_metadata_for_registered_time_series_table(table_name)
-            .await
-        {
-            time_series_table_metadata
-        } else {
-            return Err(ModelarDbEmbeddedError::InvalidArgument(format!(
-                "{table_name} is not a time series table."
-            )));
-        };
-
-        let sql = generate_read_time_series_table_sql(
-            table_name,
-            &time_series_table_medata.query_schema,
-            columns,
-            group_by,
-            maybe_start_time,
-            maybe_end_time,
-            tags,
-        );
-
-        self.read(&sql).await
-    }
 
     /// Copy the data from the time series table with the name in `source_table_name` in `self` to
     /// the time series table with the name in `target_table_name` in `target`. Note that duplicate
