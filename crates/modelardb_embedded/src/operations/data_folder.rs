@@ -997,64 +997,25 @@ mod tests {
         assert_eq!(result.unwrap_err().to_string(), missing_table_error());
     }
 
+    // Tests for vacuum().
     #[tokio::test]
-    async fn test_vacuum_normal_table() {
-        let (temp_dir, mut data_folder) = create_data_folder_with_normal_table().await;
+    async fn test_vacuum() {
+        let (temp_dir, mut data_folder) = create_data_folder_with_table().await;
 
         data_folder
-            .write(NORMAL_TABLE_NAME, normal_table_data())
+            .write(TABLE_NAME, stored_record_batch())
             .await
             .unwrap();
+        data_folder.truncate(TABLE_NAME).await.unwrap();
 
-        data_folder.truncate(NORMAL_TABLE_NAME).await.unwrap();
+        // The stale Apache Parquet file should still exist on disk alongside the _delta_log folder.
+        let table_path = temp_dir.path().join("tables").join(TABLE_NAME);
+        assert_eq!(std::fs::read_dir(&table_path).unwrap().count(), 2);
 
-        // The files should still exist on disk even though they are no longer active.
-        let table_path = format!(
-            "{}/tables/{}",
-            temp_dir.path().to_str().unwrap(),
-            NORMAL_TABLE_NAME
-        );
-        let files = std::fs::read_dir(&table_path).unwrap();
-        assert_eq!(files.count(), 2);
-
-        data_folder
-            .vacuum(NORMAL_TABLE_NAME, Some(0))
-            .await
-            .unwrap();
+        data_folder.vacuum(TABLE_NAME, Some(0)).await.unwrap();
 
         // Only the _delta_log folder should remain.
-        let files = std::fs::read_dir(&table_path).unwrap();
-        assert_eq!(files.count(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_vacuum_time_series_table() {
-        let (temp_dir, mut data_folder) = create_data_folder_with_time_series_table().await;
-
-        data_folder
-            .write(TIME_SERIES_TABLE_NAME, time_series_table_data())
-            .await
-            .unwrap();
-
-        data_folder.truncate(TIME_SERIES_TABLE_NAME).await.unwrap();
-
-        // The files should still exist on disk even though they are no longer active.
-        let column_path = format!(
-            "{}/tables/{}/field_column=3/tag_1=tag_x/tag_2=tag_a",
-            temp_dir.path().to_str().unwrap(),
-            TIME_SERIES_TABLE_NAME
-        );
-        let files = std::fs::read_dir(&column_path).unwrap();
-        assert_eq!(files.count(), 1);
-
-        data_folder
-            .vacuum(TIME_SERIES_TABLE_NAME, Some(0))
-            .await
-            .unwrap();
-
-        // No files should remain in the partition folder.
-        let files = std::fs::read_dir(&column_path).unwrap();
-        assert_eq!(files.count(), 0);
+        assert_eq!(std::fs::read_dir(&table_path).unwrap().count(), 1);
     }
 
     #[tokio::test]
@@ -1064,12 +1025,7 @@ mod tests {
 
         let result = data_folder.vacuum(MISSING_TABLE_NAME, None).await;
 
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!(
-                "Invalid Argument Error: Table with name '{MISSING_TABLE_NAME}' does not exist."
-            )
-        );
+        assert_eq!(result.unwrap_err().to_string(), missing_table_error());
     }
 
     #[tokio::test]
