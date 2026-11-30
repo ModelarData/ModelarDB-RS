@@ -144,10 +144,19 @@ impl Operations for DataFolder {
         Ok(())
     }
 
-    /// Returns the name of all the tables. If the table names could not be retrieved from the Delta
-    /// Lake, [`ModelarDbEmbeddedError`] is returned.
+    /// Returns the name of all the tables registered with the data folder, sorted by name.
     async fn tables(&mut self) -> Result<Vec<String>> {
-        self.table_names().await.map_err(|error| error.into())
+        let mut table_names = self
+            .session_context()
+            .catalog("datafusion")
+            .expect("The datafusion catalog should always exist.")
+            .schema("public")
+            .expect("The public schema should always exist.")
+            .table_names();
+
+        table_names.sort();
+
+        Ok(table_names)
     }
 
     /// Returns the schema of the table with the name in `table_name`. If the table does not exist,
