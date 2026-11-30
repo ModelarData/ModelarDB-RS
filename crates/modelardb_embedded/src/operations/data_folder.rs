@@ -217,9 +217,10 @@ impl Operations for DataFolder {
 
     /// Move all data from the table with the name in `source_table_name` in `self` to the table
     /// with the name in `target_table_name` in `target` by writing the stored columns to `target`
-    /// with [`Operations::write()`] and then truncating the source table. The error bounds of the
-    /// target table are applied to the data. If the source table does not exist, the data could not
-    /// be written to the target table, or the source table could not be truncated,
+    /// with [`Operations::write()`] and then removing the files that were written from the source
+    /// table. Data written to the source table during the move is not removed. The error bounds of
+    /// the target table are applied to the data. If the source table does not exist, the data could
+    /// not be written to the target table, or the files could not be removed from the source table,
     /// [`ModelarDbEmbeddedError`] is returned.
     async fn r#move(
         &mut self,
@@ -227,20 +228,33 @@ impl Operations for DataFolder {
         target: &mut dyn Operations,
         target_table_name: &str,
     ) -> Result<()> {
-        // The Delta Lake table only contains the stored columns, so it is scanned directly.
+        // Check that the source table exists and give a consistent error message if it does not.
+        registered_table_metadata(self, source_table_name).await?;
+
+        // The files to remove are read from the same snapshot as the data, so files added after the
+        // snapshot are not removed. The Delta Lake table only contains the stored columns.
         let delta_table = self.delta_table(source_table_name).await?;
-        let (_table, stream) = delta_table.scan_table().await?;
-        let record_batches: Vec<RecordBatch> = stream.try_collect().await?;
+        let file_paths: Vec<String> = delta_table
+            .snapshot()?
+            .log_data()
+            .iter()
+            .map(|file| file.path().to_string())
+            .collect();
 
-        // An empty table is not written since there is nothing to move.
-        if let Some(first_record_batch) = record_batches.first() {
-            let record_batch =
-                compute::concat_batches(&first_record_batch.schema(), &record_batches)?;
-
-            target.write(target_table_name, record_batch).await?;
+        // An empty table is neither written nor changed since there is nothing to move.
+        if file_paths.is_empty() {
+            return Ok(());
         }
 
-        self.truncate(source_table_name).await
+        let (_table, stream) = delta_table.scan_table().await?;
+        let record_batches: Vec<RecordBatch> = stream.try_collect().await?;
+        let record_batch = compute::concat_batches(&record_batches[0].schema(), &record_batches)?;
+
+        target.write(target_table_name, record_batch).await?;
+
+        self.remove_files(source_table_name, &file_paths)
+            .await
+            .map_err(|error| error.into())
     }
 
     /// Truncate the table with the name in `table_name` by deleting the table data in the data
