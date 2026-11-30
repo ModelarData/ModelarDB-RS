@@ -380,8 +380,8 @@ fn schemas_are_compatible(source_schema: &Schema, target_schema: &Schema) -> boo
 mod tests {
     use super::*;
 
-    use arrow::array::AsArray;
-    use arrow::datatypes::{ArrowPrimitiveType, DataType, Field, Float32Type};
+    use arrow::compute::kernels::numeric;
+    use arrow::datatypes::{ArrowPrimitiveType, DataType, Field};
     use modelardb_test::table::{self, TABLE_NAME};
     use modelardb_types::types::{ArrowTimestamp, ArrowValue, TimestampArray, ValueArray};
     use tempfile::TempDir;
@@ -666,205 +666,62 @@ mod tests {
         assert_eq!(result.unwrap_err().to_string(), missing_table_error());
     }
 
+    // Tests for read().
     #[tokio::test]
-    async fn test_read_time_series_table_from_time_series_table() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_time_series_table().await;
+    async fn test_read() {
+        let (_temp_dir, mut data_folder) = create_data_folder_with_table().await;
 
         data_folder
-            .write(TIME_SERIES_TABLE_NAME, time_series_table_data())
+            .write(TABLE_NAME, stored_record_batch())
             .await
             .unwrap();
 
-        let actual_result = data_folder_read_time_series_table(
-            &mut data_folder,
-            TIME_SERIES_TABLE_NAME,
-            &[],
-            &[],
-            None,
-            None,
-            HashMap::new(),
+        let sql = format!("SELECT * FROM {TABLE_NAME} ORDER BY timestamp");
+        let result = data_folder_read(&mut data_folder, &sql).await.unwrap();
+
+        // The generated column is computed from the stored columns after the error bounds were
+        // applied to them.
+        let stored_columns = apply_error_bounds(stored_record_batch());
+        let generated_values =
+            numeric::add(stored_columns.column(1), stored_columns.column(2)).unwrap();
+
+        let expected_result = RecordBatch::try_new(
+            Arc::new(query_schema()),
+            vec![
+                stored_columns.column(0).clone(),
+                stored_columns.column(1).clone(),
+                generated_values,
+                stored_columns.column(2).clone(),
+            ],
         )
-        .await
         .unwrap();
 
-        assert_eq!(actual_result, sorted_time_series_table_data());
+        assert_eq!(result, expected_result);
     }
 
     #[tokio::test]
-    async fn test_read_time_series_table_from_empty_time_series_table() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_time_series_table().await;
+    async fn test_read_empty_table() {
+        let (_temp_dir, mut data_folder) = create_data_folder_with_table().await;
 
-        let actual_result = data_folder_read_time_series_table(
-            &mut data_folder,
-            TIME_SERIES_TABLE_NAME,
-            &[],
-            &[],
-            None,
-            None,
-            HashMap::new(),
-        )
-        .await
-        .unwrap();
+        let sql = format!("SELECT * FROM {TABLE_NAME}");
+        let result = data_folder_read(&mut data_folder, &sql).await.unwrap();
 
-        assert_eq!(
-            actual_result,
-            RecordBatch::new_empty(Arc::new(Schema::empty()))
-        );
+        assert_eq!(result, RecordBatch::new_empty(Arc::new(Schema::empty())));
     }
 
     #[tokio::test]
-    async fn test_read_time_series_table_from_time_series_table_with_columns() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_time_series_table().await;
+    async fn test_read_missing_table() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
 
-        data_folder
-            .write(TIME_SERIES_TABLE_NAME, time_series_table_data())
-            .await
-            .unwrap();
-
-        let columns = vec![
-            ("tag_1".to_owned(), Aggregate::None),
-            ("field_1".to_owned(), Aggregate::None),
-        ];
-
-        let actual_result = data_folder_read_time_series_table(
-            &mut data_folder,
-            TIME_SERIES_TABLE_NAME,
-            &columns,
-            &[],
-            None,
-            None,
-            HashMap::new(),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            actual_result,
-            sorted_time_series_table_data().project(&[1, 3]).unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_read_time_series_table_from_time_series_table_with_aggregates() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_time_series_table().await;
-
-        data_folder
-            .write(TIME_SERIES_TABLE_NAME, time_series_table_data())
-            .await
-            .unwrap();
-
-        let columns = vec![
-            ("tag_1".to_owned(), Aggregate::None),
-            ("field_1".to_owned(), Aggregate::Count),
-            ("field_1".to_owned(), Aggregate::Min),
-            ("field_1".to_owned(), Aggregate::Max),
-            ("field_2".to_owned(), Aggregate::Sum),
-            ("field_2".to_owned(), Aggregate::Avg),
-        ];
-
-        let actual_result = data_folder_read_time_series_table(
-            &mut data_folder,
-            TIME_SERIES_TABLE_NAME,
-            &columns,
-            &["tag_1".to_owned()],
-            None,
-            None,
-            HashMap::new(),
-        )
-        .await
-        .unwrap();
-
-        // Sort the actual result by tag_1 before asserting column by column since GROUP BY does
-        // not guarantee the ordering.
-        let sort_options = SortOptions {
-            descending: false,
-            nulls_first: false,
-        };
-
-        let actual_result = sort::sort_batch(
-            &actual_result,
-            &LexOrdering::new(vec![PhysicalSortExpr {
-                expr: Arc::new(Column::new("tag_1", 0)),
-                options: sort_options,
-            }])
-            .unwrap(),
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(
-            **actual_result.column(0),
-            StringViewArray::from(vec!["tag_x", "tag_y"])
-        );
-        assert_eq!(**actual_result.column(1), Int64Array::from(vec![3, 3]));
-        assert_eq!(
-            **actual_result.column(2),
-            Float32Array::from(vec![37.0, 71.0])
-        );
-        assert_eq!(
-            **actual_result.column(3),
-            Float32Array::from(vec![39.0, 73.0])
-        );
-        assert_eq!(
-            **actual_result.column(4),
-            Float64Array::from(vec![75.0, 165.0])
-        );
-        assert_eq!(
-            **actual_result.column(5),
-            Float64Array::from(vec![25.0, 55.0])
-        );
-    }
-
-    #[tokio::test]
-    async fn test_read_time_series_table_from_time_series_table_with_invalid_column() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_time_series_table().await;
-
-        let columns = vec![(INVALID_COLUMN_NAME.to_owned(), Aggregate::None)];
-
-        let result = data_folder_read_time_series_table(
-            &mut data_folder,
-            TIME_SERIES_TABLE_NAME,
-            &columns,
-            &[],
-            None,
-            None,
-            HashMap::new(),
-        )
-        .await;
+        let sql = format!("SELECT * FROM {MISSING_TABLE_NAME}");
+        let result = data_folder_read(&mut data_folder, &sql).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
             format!(
-                "DataFusion Error: Schema error: No field named {INVALID_COLUMN_NAME}.\nValid fields are {}.",
-                time_series_table_columns()
-            )
-        );
-    }
-
-    #[tokio::test]
-    async fn test_read_time_series_table_from_time_series_table_with_invalid_group_by() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_time_series_table().await;
-
-        let group_by = vec![INVALID_COLUMN_NAME.to_owned()];
-
-        let result = data_folder_read_time_series_table(
-            &mut data_folder,
-            TIME_SERIES_TABLE_NAME,
-            &[],
-            &group_by,
-            None,
-            None,
-            HashMap::new(),
-        )
-        .await;
-
-        // The error message includes the valid fields twice when group_by is included in the query.
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!(
-                "DataFusion Error: Schema error: No field named {INVALID_COLUMN_NAME}.\nValid fields are {}, {}.",
-                time_series_table_columns(),
-                time_series_table_columns()
+                "DataFusion Error: Error during planning: \
+                table 'datafusion.public.{MISSING_TABLE_NAME}' not found"
             )
         );
     }
