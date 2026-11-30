@@ -2623,12 +2623,10 @@ mod tests {
             .unwrap();
     }
 
-    /// Return the query schema of the table in [`table::TABLE_SQL`].
     fn query_schema() -> Schema {
         table::table_metadata().query_schema.as_ref().clone()
     }
 
-    /// Return the error bounds of the table in [`table::TABLE_SQL`].
     fn error_bounds() -> HashMap<String, ErrorBound> {
         HashMap::from([
             (
@@ -2642,7 +2640,6 @@ mod tests {
         ])
     }
 
-    /// Return the generated columns of the table in [`table::TABLE_SQL`].
     fn generated_columns() -> HashMap<String, String> {
         HashMap::from([(
             "generated_value".to_owned(),
@@ -2650,8 +2647,6 @@ mod tests {
         )])
     }
 
-    /// Return a record batch with [`VALUES`] in the stored columns of the table in
-    /// [`table::TABLE_SQL`].
     fn stored_record_batch() -> RecordBatch {
         RecordBatch::try_new(
             table::table_metadata().stored_schema,
@@ -2664,7 +2659,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Return a record batch with [`VALUES`] for the table with [`LOSSLESS_TABLE_NAME`].
     fn lossless_record_batch() -> RecordBatch {
         let schema = Schema::new(vec![
             Field::new("timestamp", ArrowTimestamp::DATA_TYPE, true),
@@ -2681,17 +2675,14 @@ mod tests {
         .unwrap()
     }
 
-    /// Return `record_batch` after applying the error bounds of the table in [`table::TABLE_SQL`].
     fn apply_error_bounds(record_batch: RecordBatch) -> RecordBatch {
         modelardb_compression::apply_error_bounds(&table::table_metadata(), record_batch).unwrap()
     }
 
-    /// Return the SQL that selects the stored columns of the table with `table_name`.
     fn stored_columns_sql(table_name: &str) -> String {
         format!("SELECT timestamp, absolute_value, relative_value FROM {table_name}")
     }
 
-    /// Return the stored columns of the table with `table_name` in `data_folder`.
     async fn read_stored_columns(data_folder: &mut DataFolder, table_name: &str) -> RecordBatch {
         let sql = format!("{} ORDER BY timestamp", stored_columns_sql(table_name));
         data_folder_read(data_folder, &sql).await.unwrap()
@@ -2702,13 +2693,9 @@ mod tests {
         record_batch_stream_to_record_batch(record_batch_stream).await
     }
 
-    async fn file_count(data_folder: &DataFolder, table_name: &str) -> usize {
+    async fn active_file_count(data_folder: &DataFolder, table_name: &str) -> usize {
         let delta_table = data_folder.delta_table(table_name).await.unwrap();
         delta_table.get_file_uris().unwrap().count()
-    }
-
-    async fn delta_table_version(data_folder: &DataFolder, table_name: &str) -> Option<u64> {
-        data_folder.delta_table(table_name).await.unwrap().version()
     }
 
     async fn assert_table_exists(data_folder: &DataFolder, table_name: &str) {
@@ -2725,8 +2712,6 @@ mod tests {
         );
     }
 
-    /// Assert that the data written to the table with [`TABLE_NAME`] in `source` is still there and
-    /// that nothing was written to the table with `target_table_name` in `target`.
     async fn assert_table_not_moved(
         source: &mut DataFolder,
         target: &DataFolder,
@@ -2736,7 +2721,7 @@ mod tests {
             read_stored_columns(source, TABLE_NAME).await,
             apply_error_bounds(stored_record_batch())
         );
-        assert_eq!(file_count(target, target_table_name).await, 0);
+        assert_eq!(active_file_count(target, target_table_name).await, 0);
     }
 
     fn missing_table_error() -> String {
