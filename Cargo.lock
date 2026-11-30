@@ -3662,6 +3662,7 @@ dependencies = [
  "modelardb_auth",
  "modelardb_compression",
  "modelardb_storage",
+ "modelardb_test",
  "modelardb_types",
  "prost",
  "tempfile",

@@ -380,33 +380,18 @@ fn schemas_are_compatible(source_schema: &Schema, target_schema: &Schema) -> boo
 mod tests {
     use super::*;
 
-    use arrow::array::{
-        Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
-        StringViewArray,
-    };
-    use arrow::compute::SortOptions;
-    use arrow::datatypes::{ArrowPrimitiveType, DataType, Field};
-    use arrow_flight::flight_service_client::FlightServiceClient;
-    use datafusion::logical_expr::col;
-    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
-    use datafusion::physical_plan::expressions::Column;
-    use datafusion::physical_plan::sorts::sort;
-    use modelardb_auth::BearerInterceptor;
-    use modelardb_types::types::{
-        ArrowTimestamp, ArrowValue, ErrorBound, GeneratedColumn, TimeSeriesTableMetadata,
-        TimestampArray, ValueArray,
-    };
+    use arrow::array::AsArray;
+    use arrow::datatypes::{ArrowPrimitiveType, DataType, Field, Float32Type};
+    use modelardb_test::table::{self, TABLE_NAME};
+    use modelardb_types::types::{ArrowTimestamp, ArrowValue, TimestampArray, ValueArray};
     use tempfile::TempDir;
-    use tonic::transport::Channel;
 
-    use crate::operations::client::Client;
-    use crate::record_batch_stream_to_record_batch;
-
-    const NORMAL_TABLE_NAME: &str = "normal_table";
-    const TIME_SERIES_TABLE_NAME: &str = "time_series_table";
     const MISSING_TABLE_NAME: &str = "missing_table";
-    const TIME_SERIES_TABLE_WITH_GENERATED_COLUMN_NAME: &str = "time_series_table_with_generated";
-    const INVALID_COLUMN_NAME: &str = "invalid_column";
+    const LOSSLESS_TABLE_NAME: &str = "lossless_table";
+
+    // Values with more mantissa bits than the error bounds of the table need, so the error bounds
+    // change them when they are written.
+    const VALUES: [f32; 3] = [100.12346, -37.65432, 2500.9875];
 
     #[tokio::test]
     async fn test_create_normal_table() {
