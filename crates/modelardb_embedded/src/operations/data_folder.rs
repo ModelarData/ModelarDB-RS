@@ -194,53 +194,25 @@ impl Operations for DataFolder {
             .map_err(|error| error.into())
     }
 
-    /// Executes the SQL in `sql` and writes the result to the normal table with the name in
-    /// `target_table_name` in `target`. Note that data can be copied from both normal tables and
-    /// time series tables but only to normal tables. This is to not lossy compress data multiple
-    /// times. If `target` is not a data folder, the data could not be queried, or the result
-    /// could not be written to the normal table, [`ModelarDbEmbeddedError`] is returned.
+    /// Executes the SQL in `sql` and writes the result to the table with the name in
+    /// `target_table_name` in `target` with [`Operations::write()`], so the error bounds of the
+    /// target table are applied to the result. If the SQL could not be executed or the result could
+    /// not be written to the target table, [`ModelarDbEmbeddedError`] is returned.
     async fn copy(
         &mut self,
         sql: &str,
         target: &mut dyn Operations,
         target_table_name: &str,
     ) -> Result<()> {
-        let target_data_folder = target
-            .as_any()
-            .downcast_ref::<DataFolder>()
-            .ok_or_else(|| {
-                ModelarDbEmbeddedError::InvalidArgument("target is not a data folder.".to_owned())
-            })?;
-
-        let target_normal_table_schema = target_data_folder
-            .normal_table_schema(target_table_name)
-            .await
-            .ok_or_else(|| {
-                ModelarDbEmbeddedError::InvalidArgument(format!(
-                    "{target_table_name} is not a normal table."
-                ))
-            })?;
-
         let record_batch_stream = self.read(sql).await?;
+        let record_batch = record_batch_stream_to_record_batch(record_batch_stream).await?;
 
-        if record_batch_stream.schema() != target_normal_table_schema {
-            Err(ModelarDbEmbeddedError::InvalidArgument(format!(
-                "The schema of the data to copy does not match the schema of {target_table_name}."
-            )))
-        } else {
-            let record_batches = common::collect(record_batch_stream).await?;
-
-            target_data_folder
-                .write_record_batches(target_table_name, record_batches)
-                .await?;
-
-            Ok(())
-        }
-    }
-
-
+        // An empty result is not written since there is nothing to copy.
+        if record_batch.num_rows() == 0 {
+            return Ok(());
         }
 
+        target.write(target_table_name, record_batch).await
     }
 
     /// Move all data from the table with the name in `source_table_name` in `self` to the table

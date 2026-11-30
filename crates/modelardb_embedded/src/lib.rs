@@ -30,7 +30,7 @@ use datafusion::physical_plan::common;
 
 use crate::error::Result;
 
-/// Collects a [`RecordBatchStream`] into a [`RecordBatch`]`and returns it. If the
+/// Collects a [`RecordBatchStream`] into a [`RecordBatch`] and returns it. If the
 /// [`RecordBatchStream`] cannot be collected or the [`RecordBatches`](RecordBatch) cannot be
 /// concatenated, a [`ModelarDbEmbeddedError`] is returned.
 async fn record_batch_stream_to_record_batch(
