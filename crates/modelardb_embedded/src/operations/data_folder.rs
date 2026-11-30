@@ -967,42 +967,24 @@ mod tests {
         assert_eq!(result.unwrap_err().to_string(), missing_table_error());
     }
 
+    // Tests for drop().
     #[tokio::test]
-    async fn test_drop_time_series_table() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_time_series_table().await;
+    async fn test_drop() {
+        let (_temp_dir, mut data_folder) = create_data_folder_with_table().await;
 
-        assert!(
-            data_folder
-                .session_context()
-                .table_exist(TIME_SERIES_TABLE_NAME)
-                .unwrap()
-        );
+        data_folder.drop(TABLE_NAME).await.unwrap();
 
-        data_folder.drop(TIME_SERIES_TABLE_NAME).await.unwrap();
-
-        // Verify that the time series table was deregistered from Apache DataFusion.
+        // Verify that the table was deregistered from Apache DataFusion.
         assert!(
             !data_folder
                 .session_context()
-                .table_exist(TIME_SERIES_TABLE_NAME)
+                .table_exist(TABLE_NAME)
                 .unwrap()
         );
 
-        // Verify that the time series table was dropped from the Delta Lake.
-        assert!(
-            !data_folder
-                .is_time_series_table(TIME_SERIES_TABLE_NAME)
-                .await
-                .unwrap()
-        );
-
-        // Verify that the time series table was dropped from the Delta Lake.
-        assert!(
-            data_folder
-                .delta_table(TIME_SERIES_TABLE_NAME)
-                .await
-                .is_err()
-        );
+        // Verify that the table was dropped from the Delta Lake.
+        assert!(!data_folder.table_exists(TABLE_NAME).await.unwrap());
+        assert!(data_folder.delta_table(TABLE_NAME).await.is_err());
     }
 
     #[tokio::test]
@@ -1012,80 +994,7 @@ mod tests {
 
         let result = data_folder.drop(MISSING_TABLE_NAME).await;
 
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!(
-                "ModelarDB Storage Error: Invalid Argument Error: \
-                Table with name '{MISSING_TABLE_NAME}' does not exist."
-            )
-        );
-    }
-
-    #[tokio::test]
-    async fn test_truncate_normal_table() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_normal_table().await;
-
-        data_folder
-            .write(NORMAL_TABLE_NAME, normal_table_data())
-            .await
-            .unwrap();
-
-        let mut delta_table = data_folder.delta_table(NORMAL_TABLE_NAME).await.unwrap();
-
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 1);
-
-        data_folder.truncate(NORMAL_TABLE_NAME).await.unwrap();
-
-        delta_table.load().await.unwrap();
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 0);
-
-        // Verify that the normal table still exists.
-        assert_normal_table_exists(&data_folder, NORMAL_TABLE_NAME, normal_table_schema()).await;
-    }
-
-    #[tokio::test]
-    async fn test_truncate_time_series_table() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_time_series_table().await;
-
-        data_folder
-            .write(TIME_SERIES_TABLE_NAME, time_series_table_data())
-            .await
-            .unwrap();
-
-        let mut delta_table = data_folder
-            .delta_table(TIME_SERIES_TABLE_NAME)
-            .await
-            .unwrap();
-
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 4);
-
-        data_folder.truncate(TIME_SERIES_TABLE_NAME).await.unwrap();
-
-        delta_table.load().await.unwrap();
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 0);
-
-        // Verify that the time series table still exists.
-        assert_time_series_table_exists(
-            &data_folder,
-            TIME_SERIES_TABLE_NAME,
-            time_series_table_schema(),
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn test_truncate_missing_table() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let mut data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
-
-        let result = data_folder.truncate(MISSING_TABLE_NAME).await;
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!(
-                "Invalid Argument Error: Table with name '{MISSING_TABLE_NAME}' does not exist."
-            )
-        );
+        assert_eq!(result.unwrap_err().to_string(), missing_table_error());
     }
 
     #[tokio::test]
