@@ -216,79 +216,31 @@ impl Operations for DataFolder {
     }
 
     /// Move all data from the table with the name in `source_table_name` in `self` to the table
-    /// with the name in `target_table_name` in `target`. If `target` is not a data folder, the
-    /// schemas of the tables do not match, or the data could not be moved,
+    /// with the name in `target_table_name` in `target` by writing the stored columns to `target`
+    /// with [`Operations::write()`] and then truncating the source table. The error bounds of the
+    /// target table are applied to the data. If the source table does not exist, the data could not
+    /// be written to the target table, or the source table could not be truncated,
     /// [`ModelarDbEmbeddedError`] is returned.
     async fn r#move(
         &mut self,
         source_table_name: &str,
-        target: &dyn Operations,
+        target: &mut dyn Operations,
         target_table_name: &str,
     ) -> Result<()> {
-        let target_data_folder = target
-            .as_any()
-            .downcast_ref::<DataFolder>()
-            .ok_or_else(|| {
-                ModelarDbEmbeddedError::InvalidArgument("target is not a data folder.".to_owned())
-            })?;
+        // The Delta Lake table only contains the stored columns, so it is scanned directly.
+        let delta_table = self.delta_table(source_table_name).await?;
+        let (_table, stream) = delta_table.scan_table().await?;
+        let record_batches: Vec<RecordBatch> = stream.try_collect().await?;
 
-        let schema_mismatch_error = ModelarDbEmbeddedError::InvalidArgument(format!(
-            "The schema of {source_table_name} does not match the schema of {target_table_name}."
-        ));
+        // An empty table is not written since there is nothing to move.
+        if let Some(first_record_batch) = record_batches.first() {
+            let record_batch =
+                compute::concat_batches(&first_record_batch.schema(), &record_batches)?;
 
-        if let (Some(source_time_series_table_metadata), Some(target_time_series_table_metadata)) = (
-            self.time_series_table_metadata_for_registered_time_series_table(source_table_name)
-                .await,
-            target_data_folder
-                .time_series_table_metadata_for_registered_time_series_table(target_table_name)
-                .await,
-        ) {
-            // If both tables are time series tables, check if their schemas match and write the
-            // data in source_table_name to target_table_name if so.
-            if !schemas_are_compatible(
-                &source_time_series_table_metadata.schema,
-                &target_time_series_table_metadata.schema,
-            ) {
-                return Err(schema_mismatch_error);
-            }
-
-            let delta_table = self.delta_table(source_table_name).await?;
-            let (_table, stream) = delta_table.scan_table().await?;
-            let record_batches: Vec<RecordBatch> = stream.try_collect().await?;
-
-            target_data_folder
-                .write_record_batches(target_table_name, record_batches)
-                .await?;
-        } else if let (Some(source_normal_table_schema), Some(target_normal_table_schema)) = (
-            self.normal_table_schema(source_table_name).await,
-            target_data_folder
-                .normal_table_schema(target_table_name)
-                .await,
-        ) {
-            // If both tables are normal tables, check if their schemas match and write the data in
-            // source_table_name to target_table_name if so.
-            if !schemas_are_compatible(&source_normal_table_schema, &target_normal_table_schema) {
-                return Err(schema_mismatch_error);
-            }
-
-            let delta_table = self.delta_table(source_table_name).await?;
-            let (_table, stream) = delta_table.scan_table().await?;
-            let record_batches: Vec<RecordBatch> = stream.try_collect().await?;
-
-            target_data_folder
-                .write_record_batches(target_table_name, record_batches)
-                .await?;
-        } else {
-            return Err(ModelarDbEmbeddedError::InvalidArgument(format!(
-                "{source_table_name} and {target_table_name} are not both normal tables or time series tables."
-            )));
+            target.write(target_table_name, record_batch).await?;
         }
 
-        // Truncate the table after moving the data. This will also delete the tag hash metadata
-        // if the table is a time series table.
-        self.truncate(source_table_name).await?;
-
-        Ok(())
+        self.truncate(source_table_name).await
     }
 
     /// Truncate the table with the name in `table_name` by deleting the table data in the data
