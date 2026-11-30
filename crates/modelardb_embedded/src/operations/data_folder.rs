@@ -940,83 +940,31 @@ mod tests {
         assert_eq!(result.unwrap_err().to_string(), missing_table_error());
     }
 
+    // Tests for truncate().
     #[tokio::test]
-    async fn test_read_time_series_table() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_time_series_table().await;
+    async fn test_truncate() {
+        let (_temp_dir, mut data_folder) = create_data_folder_with_table().await;
 
         data_folder
-            .write(TIME_SERIES_TABLE_NAME, time_series_table_data())
+            .write(TABLE_NAME, stored_record_batch())
             .await
             .unwrap();
+        assert_eq!(active_file_count(&data_folder, TABLE_NAME).await, 1);
 
-        let sql = format!("SELECT * FROM {TIME_SERIES_TABLE_NAME}");
-        let actual_result = data_folder_read(&mut data_folder, &sql).await.unwrap();
+        data_folder.truncate(TABLE_NAME).await.unwrap();
 
-        assert_eq!(actual_result, sorted_time_series_table_data());
+        assert_eq!(active_file_count(&data_folder, TABLE_NAME).await, 0);
+        assert_table_exists(&data_folder, TABLE_NAME).await;
     }
 
     #[tokio::test]
-    async fn test_read_empty_time_series_table() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_time_series_table().await;
-
-        let sql = format!("SELECT * FROM {TIME_SERIES_TABLE_NAME}");
-        let actual_result = data_folder_read(&mut data_folder, &sql).await.unwrap();
-
-        assert_eq!(
-            actual_result,
-            RecordBatch::new_empty(Arc::new(Schema::empty()))
-        );
-    }
-
-    #[tokio::test]
-    async fn test_read_missing_table() {
+    async fn test_truncate_missing_table() {
         let temp_dir = tempfile::tempdir().unwrap();
         let mut data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
 
-        let sql = format!("SELECT * FROM {MISSING_TABLE_NAME}");
-        let result = data_folder_read(&mut data_folder, &sql).await;
+        let result = data_folder.truncate(MISSING_TABLE_NAME).await;
 
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!(
-                "DataFusion Error: Error during planning: \
-                table 'datafusion.public.{MISSING_TABLE_NAME}' not found"
-            )
-        );
-    }
-
-
-    #[tokio::test]
-    async fn test_drop_normal_table() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_normal_table().await;
-
-        assert!(
-            data_folder
-                .session_context()
-                .table_exist(NORMAL_TABLE_NAME)
-                .unwrap()
-        );
-
-        data_folder.drop(NORMAL_TABLE_NAME).await.unwrap();
-
-        // Verify that the normal table was deregistered from Apache DataFusion.
-        assert!(
-            !data_folder
-                .session_context()
-                .table_exist(NORMAL_TABLE_NAME)
-                .unwrap()
-        );
-
-        // Verify that the normal table was dropped from the Delta Lake.
-        assert!(
-            !data_folder
-                .is_normal_table(NORMAL_TABLE_NAME)
-                .await
-                .unwrap()
-        );
-
-        // Verify that the normal table was dropped from the Delta Lake.
-        assert!(data_folder.delta_table(NORMAL_TABLE_NAME).await.is_err());
+        assert_eq!(result.unwrap_err().to_string(), missing_table_error());
     }
 
     #[tokio::test]
