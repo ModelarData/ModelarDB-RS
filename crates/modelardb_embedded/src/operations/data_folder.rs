@@ -2702,37 +2702,44 @@ mod tests {
         record_batch_stream_to_record_batch(record_batch_stream).await
     }
 
-        (temp_dir, data_folder)
+    async fn file_count(data_folder: &DataFolder, table_name: &str) -> usize {
+        let delta_table = data_folder.delta_table(table_name).await.unwrap();
+        delta_table.get_file_uris().unwrap().count()
     }
 
-    fn time_series_table_with_generated_column_schema() -> Schema {
-        Schema::new(vec![
-            Field::new("timestamp", ArrowTimestamp::DATA_TYPE, false),
-            Field::new("tag_1", DataType::Utf8View, false),
-            Field::new("tag_2", DataType::Utf8View, false),
-            Field::new("field_1", ArrowValue::DATA_TYPE, false),
-            Field::new("field_2", ArrowValue::DATA_TYPE, false),
-            Field::new("generated", ArrowValue::DATA_TYPE, false),
-        ])
+    async fn delta_table_version(data_folder: &DataFolder, table_name: &str) -> Option<u64> {
+        data_folder.delta_table(table_name).await.unwrap().version()
     }
 
-    fn invalid_table_data() -> RecordBatch {
-        let timestamps = TimestampArray::from(vec![100, 100, 200, 200, 300, 300]);
-        let tag = StringViewArray::from(vec!["tag_x", "tag_y", "tag_x", "tag_y", "tag_x", "tag_y"]);
-        let field = ValueArray::from(vec![37.0, 73.0, 38.0, 72.0, 39.0, 71.0]);
+    async fn assert_table_exists(data_folder: &DataFolder, table_name: &str) {
+        // Verify that the table exists in the Delta Lake.
+        assert!(data_folder.table_exists(table_name).await.unwrap());
+        assert!(data_folder.delta_table(table_name).await.is_ok());
 
-        RecordBatch::try_new(
-            Arc::new(invalid_table_schema()),
-            vec![Arc::new(timestamps), Arc::new(tag), Arc::new(field)],
-        )
-        .unwrap()
+        // Verify that the table is registered with Apache DataFusion.
+        assert!(
+            data_folder
+                .session_context()
+                .table_exist(table_name)
+                .unwrap()
+        );
     }
 
-    fn invalid_table_schema() -> Schema {
-        Schema::new(vec![
-            Field::new("timestamp", ArrowTimestamp::DATA_TYPE, false),
-            Field::new("tag", DataType::Utf8View, false),
-            Field::new("field", ArrowValue::DATA_TYPE, false),
-        ])
+    /// Assert that the data written to the table with [`TABLE_NAME`] in `source` is still there and
+    /// that nothing was written to the table with `target_table_name` in `target`.
+    async fn assert_table_not_moved(
+        source: &mut DataFolder,
+        target: &DataFolder,
+        target_table_name: &str,
+    ) {
+        assert_eq!(
+            read_stored_columns(source, TABLE_NAME).await,
+            apply_error_bounds(stored_record_batch())
+        );
+        assert_eq!(file_count(target, target_table_name).await, 0);
+    }
+
+    fn missing_table_error() -> String {
+        format!("Invalid Argument Error: Table with name '{MISSING_TABLE_NAME}' does not exist.")
     }
 }
