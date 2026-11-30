@@ -331,14 +331,11 @@ async fn registered_table_metadata(
     data_folder
         .table_metadata_for_registered_table(table_name)
         .await
-        .ok_or_else(|| table_does_not_exist_error(table_name))
-}
-
-/// Return a [`ModelarDbEmbeddedError`] stating that the table with `table_name` does not exist.
-fn table_does_not_exist_error(table_name: &str) -> ModelarDbEmbeddedError {
-    ModelarDbEmbeddedError::InvalidArgument(format!(
-        "Table with name '{table_name}' does not exist."
-    ))
+        .ok_or_else(|| {
+            ModelarDbEmbeddedError::InvalidArgument(format!(
+                "Table with name '{table_name}' does not exist."
+            ))
+        })
 }
 
 /// Compare `source_schema` and `target_schema` and return [`true`] if they have the same number of
