@@ -2650,57 +2650,32 @@ mod tests {
         )])
     }
 
-    fn sorted_time_series_table_data() -> RecordBatch {
-        sort_by_tags_and_timestamp(&time_series_table_data())
-    }
-
-    /// Sort `record_batch` by `tag_1`, `tag_2`, and `timestamp` so tests are not flaky.
-    fn sort_by_tags_and_timestamp(record_batch: &RecordBatch) -> RecordBatch {
-        let sort_options = SortOptions {
-            descending: false,
-            nulls_first: false,
-        };
-
-        let physical_sort_exprs = vec![
-            PhysicalSortExpr {
-                expr: Arc::new(Column::new("tag_1", 1)),
-                options: sort_options,
-            },
-            PhysicalSortExpr {
-                expr: Arc::new(Column::new("tag_2", 2)),
-                options: sort_options,
-            },
-            PhysicalSortExpr {
-                expr: Arc::new(Column::new("timestamp", 0)),
-                options: sort_options,
-            },
-        ];
-
-        sort::sort_batch(
-            record_batch,
-            &LexOrdering::new(physical_sort_exprs).unwrap(),
-            None,
+    /// Return a record batch with [`VALUES`] in the stored columns of the table in
+    /// [`table::TABLE_SQL`].
+    fn stored_record_batch() -> RecordBatch {
+        RecordBatch::try_new(
+            table::table_metadata().stored_schema,
+            vec![
+                Arc::new(TimestampArray::from(vec![0, 1, 2])),
+                Arc::new(ValueArray::from(VALUES.to_vec())),
+                Arc::new(ValueArray::from(VALUES.to_vec())),
+            ],
         )
         .unwrap()
     }
 
-    fn time_series_table_data() -> RecordBatch {
-        let timestamps = TimestampArray::from(vec![100, 100, 200, 200, 300, 300]);
-        let tag_1 =
-            StringViewArray::from(vec!["tag_x", "tag_y", "tag_x", "tag_y", "tag_x", "tag_y"]);
-        let tag_2 =
-            StringViewArray::from(vec!["tag_a", "tag_b", "tag_a", "tag_b", "tag_a", "tag_b"]);
-        let field_1 = ValueArray::from(vec![37.0, 73.0, 38.0, 72.0, 39.0, 71.0]);
-        let field_2 = ValueArray::from(vec![24.0, 56.0, 25.0, 55.0, 26.0, 54.0]);
+    /// Return a record batch with [`VALUES`] for the table with [`LOSSLESS_TABLE_NAME`].
+    fn lossless_record_batch() -> RecordBatch {
+        let schema = Schema::new(vec![
+            Field::new("timestamp", ArrowTimestamp::DATA_TYPE, true),
+            Field::new("value", ArrowValue::DATA_TYPE, true),
+        ]);
 
         RecordBatch::try_new(
-            Arc::new(time_series_table_schema()),
+            Arc::new(schema),
             vec![
-                Arc::new(timestamps),
-                Arc::new(tag_1),
-                Arc::new(tag_2),
-                Arc::new(field_1),
-                Arc::new(field_2),
+                Arc::new(TimestampArray::from(vec![0, 1, 2])),
+                Arc::new(ValueArray::from(VALUES.to_vec())),
             ],
         )
         .unwrap()
