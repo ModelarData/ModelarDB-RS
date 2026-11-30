@@ -251,9 +251,7 @@ impl Operations for DataFolder {
                 .await
                 .map_err(|error| error.into())
         } else {
-            Err(ModelarDbEmbeddedError::InvalidArgument(format!(
-                "Table with name '{table_name}' does not exist."
-            )))
+            Err(table_does_not_exist_error(table_name))
         }
     }
 
@@ -287,9 +285,7 @@ impl Operations for DataFolder {
                 .await
                 .map_err(|error| error.into())
         } else {
-            Err(ModelarDbEmbeddedError::InvalidArgument(format!(
-                "Table with name '{table_name}' does not exist."
-            )))
+            Err(table_does_not_exist_error(table_name))
         }
     }
 
@@ -307,9 +303,7 @@ impl Operations for DataFolder {
                 .await
                 .map_err(|error| error.into())
         } else {
-            Err(ModelarDbEmbeddedError::InvalidArgument(format!(
-                "Table with name '{table_name}' does not exist."
-            )))
+            Err(table_does_not_exist_error(table_name))
         }
     }
 }
