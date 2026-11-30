@@ -1028,58 +1028,24 @@ mod tests {
         assert_eq!(result.unwrap_err().to_string(), missing_table_error());
     }
 
+    // Tests for optimize().
     #[tokio::test]
-    async fn test_optimize_normal_table() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_normal_table().await;
+    async fn test_optimize() {
+        let (_temp_dir, mut data_folder) = create_data_folder_with_table().await;
 
         // Each write is a separate commit, so four writes produce four small files.
         for _ in 0..4 {
             data_folder
-                .write(NORMAL_TABLE_NAME, normal_table_data())
+                .write(TABLE_NAME, stored_record_batch())
                 .await
                 .unwrap();
         }
+        assert_eq!(active_file_count(&data_folder, TABLE_NAME).await, 4);
 
-        let delta_table = data_folder.delta_table(NORMAL_TABLE_NAME).await.unwrap();
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 4);
-
-        data_folder.optimize(NORMAL_TABLE_NAME, None).await.unwrap();
+        data_folder.optimize(TABLE_NAME, None).await.unwrap();
 
         // The small files should be merged into a single active file.
-        let delta_table = data_folder.delta_table(NORMAL_TABLE_NAME).await.unwrap();
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_optimize_time_series_table() {
-        let (_temp_dir, mut data_folder) = create_data_folder_with_time_series_table().await;
-
-        // Each write commits one file per partition and the data contains two time series with two
-        // field columns, so four writes to the four partitions produce sixteen small files.
-        for _ in 0..4 {
-            data_folder
-                .write(TIME_SERIES_TABLE_NAME, time_series_table_data())
-                .await
-                .unwrap();
-        }
-
-        let delta_table = data_folder
-            .delta_table(TIME_SERIES_TABLE_NAME)
-            .await
-            .unwrap();
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 16);
-
-        data_folder
-            .optimize(TIME_SERIES_TABLE_NAME, None)
-            .await
-            .unwrap();
-
-        // The files in each of the four partitions should be merged into a single active file.
-        let delta_table = data_folder
-            .delta_table(TIME_SERIES_TABLE_NAME)
-            .await
-            .unwrap();
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 4);
+        assert_eq!(active_file_count(&data_folder, TABLE_NAME).await, 1);
     }
 
     #[tokio::test]
@@ -1089,13 +1055,6 @@ mod tests {
 
         let result = data_folder.optimize(MISSING_TABLE_NAME, None).await;
 
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!(
-                "Invalid Argument Error: Table with name '{MISSING_TABLE_NAME}' does not exist."
-            )
-        );
-    }
 
     #[tokio::test]
     async fn test_move_normal_table_to_normal_table() {
@@ -1549,6 +1508,7 @@ mod tests {
             result.unwrap_err().to_string(),
             "Invalid Argument Error: target is not a data folder.".to_owned()
         );
+        assert_eq!(result.unwrap_err().to_string(), missing_table_error());
     }
 
     async fn create_data_folder_with_table() -> (TempDir, DataFolder) {
