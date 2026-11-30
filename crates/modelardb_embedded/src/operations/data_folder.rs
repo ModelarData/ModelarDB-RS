@@ -2594,14 +2594,16 @@ mod tests {
         );
     }
 
-    async fn create_data_folder_with_normal_table() -> (TempDir, DataFolder) {
+    async fn create_data_folder_with_table() -> (TempDir, DataFolder) {
         let temp_dir = tempfile::tempdir().unwrap();
         let mut data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
 
         data_folder
             .create(
-                NORMAL_TABLE_NAME,
-                TableType::NormalTable(normal_table_schema()),
+                TABLE_NAME,
+                query_schema(),
+                error_bounds(),
+                generated_columns(),
             )
             .await
             .unwrap();
@@ -2609,62 +2611,43 @@ mod tests {
         (temp_dir, data_folder)
     }
 
-    fn lazy_modelardb_client() -> Client {
-        let interceptor = BearerInterceptor {
-            maybe_authorization: None,
-        };
+    async fn create_lossless_table(data_folder: &mut DataFolder) {
+        data_folder
+            .create(
+                LOSSLESS_TABLE_NAME,
+                lossless_record_batch().schema().as_ref().clone(),
+                HashMap::new(),
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+    }
 
-        Client {
-            flight_client: FlightServiceClient::with_interceptor(
-                Channel::from_static("localhost").connect_lazy(),
-                interceptor,
+    /// Return the query schema of the table in [`table::TABLE_SQL`].
+    fn query_schema() -> Schema {
+        table::table_metadata().query_schema.as_ref().clone()
+    }
+
+    /// Return the error bounds of the table in [`table::TABLE_SQL`].
+    fn error_bounds() -> HashMap<String, ErrorBound> {
+        HashMap::from([
+            (
+                "absolute_value".to_owned(),
+                ErrorBound::try_new_absolute(1.0).unwrap(),
             ),
-        }
-    }
-
-    fn normal_table_data() -> RecordBatch {
-        let ids = Int32Array::from(vec![1, 2, 3, 4, 5, 6]);
-        let names = StringViewArray::from(vec!["Alice", "Bob", "Charlie", "David", "Eve", "Frank"]);
-        let ages = Int8Array::from(vec![20, 30, 40, 25, 35, 45]);
-        let heights = Int16Array::from(vec![160, 170, 180, 165, 175, 185]);
-        let weights = Int16Array::from(vec![60, 70, 80, 65, 75, 85]);
-
-        RecordBatch::try_new(
-            Arc::new(normal_table_schema()),
-            vec![
-                Arc::new(ids),
-                Arc::new(names),
-                Arc::new(ages),
-                Arc::new(heights),
-                Arc::new(weights),
-            ],
-        )
-        .unwrap()
-    }
-
-    fn normal_table_schema() -> Schema {
-        Schema::new(vec![
-            Field::new("id", DataType::Int32, false),
-            Field::new("name", DataType::Utf8View, false),
-            Field::new("age", DataType::Int8, false),
-            Field::new("height", DataType::Int16, false),
-            Field::new("weight", DataType::Int16, false),
+            (
+                "relative_value".to_owned(),
+                ErrorBound::try_new_relative(5.0).unwrap(),
+            ),
         ])
     }
 
-    async fn create_data_folder_with_time_series_table() -> (TempDir, DataFolder) {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let mut data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
-
-        let table_type =
-            TableType::TimeSeriesTable(time_series_table_schema(), HashMap::new(), HashMap::new());
-
-        data_folder
-            .create(TIME_SERIES_TABLE_NAME, table_type)
-            .await
-            .unwrap();
-
-        (temp_dir, data_folder)
+    /// Return the generated columns of the table in [`table::TABLE_SQL`].
+    fn generated_columns() -> HashMap<String, String> {
+        HashMap::from([(
+            "generated_value".to_owned(),
+            "absolute_value + relative_value".to_owned(),
+        )])
     }
 
     fn sorted_time_series_table_data() -> RecordBatch {
