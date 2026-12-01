@@ -395,18 +395,18 @@ class Operations:
         """
         sql_ptr = ffi.new("char[]", bytes(sql, "UTF-8"))
 
-        decompressed_batch_ffi = FFIArray.from_type(RecordBatch)
+        batch_ffi = FFIArray.from_type(RecordBatch)
 
         return_code = self.__library.modelardb_embedded_read(
             self.__operations_ptr,
             self.__is_data_folder,
             sql_ptr,
-            decompressed_batch_ffi.array_ptr,
-            decompressed_batch_ffi.schema_ptr,
+            batch_ffi.array_ptr,
+            batch_ffi.schema_ptr,
         )
         self.__check_return_code_and_raise_error(return_code)
 
-        return decompressed_batch_ffi.array()
+        return batch_ffi.array()
 
     def copy(self, sql: str, target: Self, target_table_name: str):
         """Executes an `sql` statement and copies the result to the normal
