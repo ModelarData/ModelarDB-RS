@@ -403,6 +403,20 @@ fn error_bounds_array_to_error_bounds(
     }
 
     error_bounds
+/// Converts the [`MapArray`] in `map_array` to a [`HashMap`].
+fn map_array_to_map_of_string_to_string(map_array: &MapArray) -> HashMap<String, String> {
+    let entries = map_array.entries();
+    let keys = modelardb_types::array!(entries, 0, StringArray);
+    let values = modelardb_types::array!(entries, 1, StringArray);
+
+    let mut map = HashMap::new();
+    for index in 0..entries.len() {
+        let key = keys.value(index);
+        let value = values.value(index);
+        map.insert(key.to_owned(), value.to_owned());
+    }
+
+    map
 }
 
 /// Writes the name of all tables to `tables_array_ptr` and `tables_array_schema_ptr` in the
