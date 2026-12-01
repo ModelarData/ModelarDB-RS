@@ -88,7 +88,6 @@ class TestOperations(unittest.TestCase):
             with self.assertRaises(ValueError) as context:
                 data_folder.create(TABLE_NAME, table_query_schema(), {"absolute_value": 1.0})
 
-            )
             error_message = "An error bound must be an AbsoluteErrorBound or a RelativeErrorBound."
             self.assertEqual(error_message, str(context.exception))
             self.assertEqual(data_folder.tables(), [])
@@ -96,11 +95,9 @@ class TestOperations(unittest.TestCase):
     def test_data_folder_tables(self):
         with TemporaryDirectory() as temp_dir:
             data_folder = Operations.open_local(temp_dir)
-            create_tables_in_data_folder(data_folder)
+            create_table_in_data_folder(data_folder)
 
-            self.assertEqual(
-                data_folder.tables(), [NORMAL_TABLE_NAME, TIME_SERIES_TABLE_NAME]
-            )
+            self.assertEqual(data_folder.tables(), [TABLE_NAME])
 
     def test_data_folder_schema(self):
         with TemporaryDirectory() as temp_dir:
