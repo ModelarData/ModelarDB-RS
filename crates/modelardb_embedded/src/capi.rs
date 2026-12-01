@@ -36,7 +36,7 @@ use std::path::Path as StdPath;
 use std::ptr;
 use std::sync::{Arc, LazyLock};
 
-use arrow::array::{self, Array, Float32Array, Int8Array, MapArray, StringArray, StructArray};
+use arrow::array::{self, Array, Float32Array, MapArray, StringArray, StructArray};
 use arrow::ffi::{self, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow::record_batch::RecordBatch;
 use modelardb_storage::data_folder::DataFolder;
@@ -48,7 +48,6 @@ use crate::operations::Operations;
 use crate::operations::client::Client;
 use crate::operations::data_folder::DataFolderDataSink;
 use crate::record_batch_stream_to_record_batch;
-use crate::{Aggregate, TableType};
 
 /// A shared Tokio runtime for executing all asynchronous tasks when `modelardb_embedded` is not
 /// used through Rust. If it cannot be created, `modelardb_embedded` will panic as an asynchronous
@@ -634,243 +633,11 @@ unsafe fn copy(
     TOKIO_RUNTIME.block_on(source.copy(sql, target, target_table_name))
 }
 
-/// Reads data from the time series table with the table name in `table_name_ptr` in the [`DataFolder`] or
-/// [`Client`] in `maybe_operations_ptr` and writes it to `decompressed_struct_array_ptr` and
-/// `decompressed_struct_array_schema_ptr`. The remaining parameters optionally specify which subset
-/// of the data to read. Assumes `maybe_operations_ptr` points to a [`DataFolder`] or [`Client`];
-/// `table_name_ptr` points to a valid C string; `columns_array_ptr` and `columns_array_schema_ptr`
-/// points to a [`StructArray`]; `group_by_array_ptr` and `group_by_array_schema_ptr` points to a
-/// [`StringArray`]; `start_time_ptr` points to a valid C string with an ISO 8601 timestamp;
-/// `end_time_ptr` points to a valid C string with an ISO 8601 timestamp; `tags_array_ptr` and
-/// `tags_array_schema_ptr` points to a [`MapArray`]; decompressed_struct_array_ptr` is a valid
-/// pointer to enough memory for an Apache Arrow C Data Interface Array; and
-/// `decompressed_struct_array_schema_ptr` is a valid pointer to enough memory for an Apache Arrow C
-/// Data Interface Schema.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn modelardb_embedded_read_time_series_table(
-    maybe_operations_ptr: *mut c_void,
-    is_data_folder: bool,
-    table_name_ptr: *const c_char,
-    columns_array_ptr: *const FFI_ArrowArray,
-    columns_array_schema_ptr: *const FFI_ArrowSchema,
-    group_by_array_ptr: *const FFI_ArrowArray,
-    group_by_array_schema_ptr: *const FFI_ArrowSchema,
-    start_time_ptr: *const c_char,
-    end_time_ptr: *const c_char,
-    tags_array_ptr: *const FFI_ArrowArray,
-    tags_array_schema_ptr: *const FFI_ArrowSchema,
-    decompressed_struct_array_ptr: *mut FFI_ArrowArray,
-    decompressed_struct_array_schema_ptr: *mut FFI_ArrowSchema,
-) -> c_int {
-    let maybe_unit = unsafe {
-        read_time_series_table(
-            maybe_operations_ptr,
-            is_data_folder,
-            table_name_ptr,
-            columns_array_ptr,
-            columns_array_schema_ptr,
-            group_by_array_ptr,
-            group_by_array_schema_ptr,
-            start_time_ptr,
-            end_time_ptr,
-            tags_array_ptr,
-            tags_array_schema_ptr,
-            decompressed_struct_array_ptr,
-            decompressed_struct_array_schema_ptr,
-        )
-    };
-
-    set_error_and_return_code(maybe_unit)
-}
-
-/// See documentation for [`modelardb_embedded_read_time_series_table()`].
-#[allow(clippy::too_many_arguments)]
-unsafe fn read_time_series_table(
-    maybe_operations_ptr: *mut c_void,
-    is_data_folder: bool,
-    table_name_ptr: *const c_char,
-    columns_array_ptr: *const FFI_ArrowArray,
-    columns_array_schema_ptr: *const FFI_ArrowSchema,
-    group_by_array_ptr: *const FFI_ArrowArray,
-    group_by_array_schema_ptr: *const FFI_ArrowSchema,
-    start_time_ptr: *const c_char,
-    end_time_ptr: *const c_char,
-    tags_array_ptr: *const FFI_ArrowArray,
-    tags_array_schema_ptr: *const FFI_ArrowSchema,
-    decompressed_struct_array_ptr: *mut FFI_ArrowArray,
-    decompressed_struct_array_schema_ptr: *mut FFI_ArrowSchema,
-) -> Result<()> {
-    let modelardb = unsafe { c_void_to_operations(maybe_operations_ptr, is_data_folder)? };
-
-    let table_name = unsafe { c_char_ptr_to_str(table_name_ptr)? };
-    let maybe_start_time = unsafe { c_char_ptr_to_maybe_str(start_time_ptr)? };
-    let maybe_end_time = unsafe { c_char_ptr_to_maybe_str(end_time_ptr)? };
-    let columns_array_data =
-        unsafe { ffi::from_ffi(columns_array_ptr.read(), &columns_array_schema_ptr.read())? };
-    let columns_array: StructArray = columns_array_data.into();
-    let columns = columns_array_to_columns(&columns_array)?;
-    let group_by_array_data =
-        unsafe { ffi::from_ffi(group_by_array_ptr.read(), &group_by_array_schema_ptr.read())? };
-    let group_by_array: StringArray = group_by_array_data.into();
-    let group_by: Vec<String> = (0..group_by_array.len())
-        .map(|index| group_by_array.value(index).to_owned())
-        .collect();
-    let tags_array_data =
-        unsafe { ffi::from_ffi(tags_array_ptr.read(), &tags_array_schema_ptr.read())? };
-    let tags_array: MapArray = tags_array_data.into();
-    let tags = map_array_to_map_of_string_to_string(&tags_array);
-
-    let decompressed_data_stream = TOKIO_RUNTIME.block_on(modelardb.read_time_series_table(
-        table_name,
-        &columns,
-        &group_by,
-        maybe_start_time,
-        maybe_end_time,
-        tags,
-    ))?;
-
-    let decompressed_data = TOKIO_RUNTIME.block_on(record_batch_stream_to_record_batch(
-        decompressed_data_stream,
-    ))?;
-
-    unsafe {
-        record_batch_to_pointers(
-            decompressed_data,
-            decompressed_struct_array_ptr,
-            decompressed_struct_array_schema_ptr,
-        )
-    }
-}
-
-/// Converts the [`StructArray`] in `columns_array` to a list of (String, [`Aggregate`]) tuples,
-/// returns [`ModelarDbEmbeddedError`] if the [`i8`] is not defined in [`Aggregate`].
-fn columns_array_to_columns(columns_array: &StructArray) -> Result<Vec<(String, Aggregate)>> {
-    let column_names = modelardb_types::array!(columns_array, 0, StringArray);
-    let column_aggregate_values = modelardb_types::array!(columns_array, 1, Int8Array);
-
-    let mut columns = vec![];
-    for index in 0..columns_array.len() {
-        let column_name = column_names.value(index);
-        let column_aggregate_value = column_aggregate_values.value(index);
-        let column_aggregate = match column_aggregate_value {
-            0 => Ok(Aggregate::None),
-            1 => Ok(Aggregate::Count),
-            2 => Ok(Aggregate::Min),
-            3 => Ok(Aggregate::Max),
-            4 => Ok(Aggregate::Sum),
-            5 => Ok(Aggregate::Avg),
-            _ => Err(ModelarDbEmbeddedError::InvalidArgument(
-                "Unsupported aggregate operation.".to_owned(),
-            )),
-        };
-
-        columns.push((column_name.to_owned(), column_aggregate?));
-    }
-
-    Ok(columns)
-}
-
-/// Copies data from the time series table with the name in `source_table_name_ptr` in the [`DataFolder`] or
-/// [`Client`] in `maybe_source_operations_ptr` to the time series table with the name in
-/// `target_table_name_ptr` in the [`DataFolder`] or [`Client`] in
-/// `maybe_target_operations_ptr`. `maybe_source_operations_ptr` and `maybe_target_operations_ptr`
-/// cannot be different types. The remaining parameters optionally specify which subset of the data
-/// to copy. Duplicate data is not dropped. Assumes `maybe_source_operations_ptr` points to a
-/// [`DataFolder`] or [`Client`]; `source_table_name_ptr` points to a valid C string;
-/// `maybe_target_operations_ptr` points to a [`DataFolder`] or [`Client`]; and `target_table_name_ptr`
-/// points to a valid C string; `start_time_ptr` points to a valid C string with an ISO 8601
-/// timestamp; `end_time_ptr` points to a valid C string with an ISO 8601 timestamp; and
-/// `tags_array_ptr` and `tags_array_schema_ptr` points to a [`MapArray`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn modelardb_embedded_copy_time_series_table(
-    maybe_source_operations_ptr: *mut c_void,
-    is_data_folder: bool,
-    source_table_name_ptr: *const c_char,
-    maybe_target_operations_ptr: *mut c_void,
-    target_table_name_ptr: *const c_char,
-    start_time_ptr: *const c_char,
-    end_time_ptr: *const c_char,
-    tags_array_ptr: *const FFI_ArrowArray,
-    tags_array_schema_ptr: *const FFI_ArrowSchema,
-) -> c_int {
-    let maybe_unit = unsafe {
-        copy_time_series_table(
             maybe_source_operations_ptr,
-            is_data_folder,
-            source_table_name_ptr,
             maybe_target_operations_ptr,
-            target_table_name_ptr,
-            start_time_ptr,
-            end_time_ptr,
-            tags_array_ptr,
-            tags_array_schema_ptr,
-        )
     };
-
-    set_error_and_return_code(maybe_unit)
-}
-
-/// See documentation for [`modelardb_embedded_copy_time_series_table()`].
-#[allow(clippy::too_many_arguments)]
-unsafe fn copy_time_series_table(
-    maybe_source_operations_ptr: *mut c_void,
-    is_data_folder: bool,
-    source_table_name_ptr: *const c_char,
-    maybe_target_operations_ptr: *mut c_void,
-    target_table_name_ptr: *const c_char,
-    start_time_ptr: *const c_char,
-    end_time_ptr: *const c_char,
-    tags_array_ptr: *const FFI_ArrowArray,
-    tags_array_schema_ptr: *const FFI_ArrowSchema,
-) -> Result<()> {
-    let source = unsafe { c_void_to_operations(maybe_source_operations_ptr, is_data_folder)? };
-    let source_table_name = unsafe { c_char_ptr_to_str(source_table_name_ptr)? };
-
-    let target = unsafe { c_void_to_operations(maybe_target_operations_ptr, is_data_folder)? };
     let target_table_name = unsafe { c_char_ptr_to_str(target_table_name_ptr)? };
 
-    let maybe_start_time = unsafe { c_char_ptr_to_maybe_str(start_time_ptr)? };
-    let maybe_end_time = unsafe { c_char_ptr_to_maybe_str(end_time_ptr)? };
-    let tags_array_data =
-        unsafe { ffi::from_ffi(tags_array_ptr.read(), &tags_array_schema_ptr.read())? };
-    let tags_array: MapArray = tags_array_data.into();
-    let tags = map_array_to_map_of_string_to_string(&tags_array);
-
-    TOKIO_RUNTIME.block_on(source.copy_time_series_table(
-        source_table_name,
-        target,
-        target_table_name,
-        maybe_start_time,
-        maybe_end_time,
-        tags,
-    ))
-}
-
-/// Returns a reference to a [`&str`] if `maybe_cstr_ptr` is a valid pointer to a [`CStr`] in UTF-8.
-/// Returns [`None`] if `maybe_cstr_ptr` is null and [`ModelarDbEmbeddedError`] if `maybe_cstr_ptr`
-/// is unaligned or if the string is not UTF-8.
-unsafe fn c_char_ptr_to_maybe_str<'a>(maybe_cstr_ptr: *const c_char) -> Result<Option<&'a str>> {
-    if maybe_cstr_ptr.is_null() {
-        Ok(None)
-    } else {
-        unsafe { c_char_ptr_to_str(maybe_cstr_ptr).map(Some) }
-    }
-}
-
-/// Converts the [`MapArray`] in `map_array` to a [`HashMap`].
-fn map_array_to_map_of_string_to_string(map_array: &MapArray) -> HashMap<String, String> {
-    let entries = map_array.entries();
-    let keys = modelardb_types::array!(entries, 0, StringArray);
-    let values = modelardb_types::array!(entries, 1, StringArray);
-
-    let mut map = HashMap::new();
-    for index in 0..entries.len() {
-        let key = keys.value(index);
-        let value = values.value(index);
-        map.insert(key.to_owned(), value.to_owned());
-    }
-
-    map
 }
 
 /// Move all data from the table with the name in `source_table_name_ptr` in the [`DataFolder`] or
