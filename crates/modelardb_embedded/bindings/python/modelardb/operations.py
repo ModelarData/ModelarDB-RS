@@ -39,17 +39,6 @@ class ModelarDBType(Enum):
     DataFolder = 3
 
 
-class Aggregate(Enum):
-    """Aggregate operations supported by :meth:`Operations.read`."""
-
-    NONE = 0
-    COUNT = 1
-    MIN = 2
-    MAX = 3
-    SUM = 4
-    AVG = 5
-
-
 class Operations:
     """Class used to interact with a ModelarDB data folder or a ModelarDB node."""
 
