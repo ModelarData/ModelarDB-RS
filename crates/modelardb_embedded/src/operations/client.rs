@@ -234,8 +234,8 @@ impl Operations for Client {
         Ok(())
     }
 
-    /// Returns the name of all the tables. If the table names could not be retrieved,
-    /// [`ModelarDbEmbeddedError`] is returned.
+    /// Returns the name of all the tables, sorted by name. If the table names could not be
+    /// retrieved, [`ModelarDbEmbeddedError`] is returned.
     async fn tables(&mut self) -> Result<Vec<String>> {
         let criteria = Criteria {
             expression: vec![].into(),
@@ -250,6 +250,8 @@ impl Operations for Client {
                     table_names.push(table);
                 }
             }
+
+            table_names.sort();
 
             Ok(table_names)
         } else {
