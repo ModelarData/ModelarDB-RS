@@ -293,22 +293,22 @@ unsafe fn modelardb_type(
     Ok(())
 }
 
-/// Creates a table with the name in `table_name_ptr`, the schema in `schema_ptr`, and the error
-/// bounds in `error_bounds_array_ptr` in the [`DataFolder`] or [`Client`] in `maybe_operations_ptr`.
+/// Creates a table with the name in `table_name_ptr`, the columns in `schema_ptr`, the error bounds
+/// in `error_bounds_array_ptr`, and the generated column expressions in
+/// `generated_columns_array_ptr` in the [`DataFolder`] or [`Client`] in `maybe_operations_ptr`.
 /// Assumes `maybe_operations_ptr` points to a [`DataFolder`] or [`Client`]; `table_name_ptr` points
 /// to a valid C string; `schema_ptr` points to an Apache Arrow [`Schema`]; `error_bounds_array_ptr`
-/// and `error_bounds_array_schema_ptr` point to a [`MapArray`] that maps from field column names to
-/// error bounds; and `generated_columns_array_ptr` and `generated_columns_array_schema_ptr` point
-/// to a [`MapArray`] that maps from field column names to generated columns. If an error bound is
-/// zero the column with that name is stored losslessly, if the error bound is positive it is
-/// interpreted as an absolute error bound, and if the error bound is negative it is interpreted as
-/// a relative error bound.
+/// and `error_bounds_array_schema_ptr` point to a [`MapArray`] that maps from column names to error
+/// bounds; and `generated_columns_array_ptr` and `generated_columns_array_schema_ptr` point to a
+/// [`MapArray`] that maps from column names to generated column expressions. If an error bound is
+/// positive, it is interpreted as an absolute error bound, and if the error bound is negative, it
+/// is interpreted as a relative error bound. Columns without an error bound or a generated column
+/// expression are stored losslessly.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn modelardb_embedded_create(
     maybe_operations_ptr: *mut c_void,
     is_data_folder: bool,
     table_name_ptr: *const c_char,
-    is_time_series_table: bool,
     schema_ptr: *const FFI_ArrowSchema,
     error_bounds_array_ptr: *const FFI_ArrowArray,
     error_bounds_array_schema_ptr: *const FFI_ArrowSchema,
@@ -320,7 +320,6 @@ pub unsafe extern "C" fn modelardb_embedded_create(
             maybe_operations_ptr,
             is_data_folder,
             table_name_ptr,
-            is_time_series_table,
             schema_ptr,
             error_bounds_array_ptr,
             error_bounds_array_schema_ptr,
@@ -338,7 +337,6 @@ unsafe fn create(
     maybe_operations_ptr: *mut c_void,
     is_data_folder: bool,
     table_name_ptr: *const c_char,
-    is_time_series_table: bool,
     schema_ptr: *const FFI_ArrowSchema,
     error_bounds_array_ptr: *const FFI_ArrowArray,
     error_bounds_array_schema_ptr: *const FFI_ArrowSchema,
@@ -355,6 +353,8 @@ unsafe fn create(
             &error_bounds_array_schema_ptr.read(),
         )?
     };
+    let error_bounds_array: MapArray = error_bounds_array_data.into();
+    let error_bounds = error_bounds_array_to_error_bounds(&error_bounds_array)?;
 
     let generated_columns_array_data = unsafe {
         ffi::from_ffi(
@@ -362,18 +362,10 @@ unsafe fn create(
             &generated_columns_array_schema_ptr.read(),
         )?
     };
+    let generated_columns_array: MapArray = generated_columns_array_data.into();
+    let generated_columns = map_array_to_map_of_string_to_string(&generated_columns_array);
 
-    let table_type = if is_time_series_table {
-        let error_bounds_array: MapArray = error_bounds_array_data.into();
-        let error_bounds = error_bounds_array_to_error_bounds(&error_bounds_array);
-        let generated_columns_array: MapArray = generated_columns_array_data.into();
-        let generated_columns = map_array_to_map_of_string_to_string(&generated_columns_array);
-        TableType::TimeSeriesTable(schema, error_bounds, generated_columns)
-    } else {
-        TableType::NormalTable(schema)
-    };
-
-    TOKIO_RUNTIME.block_on(modelardb.create(table_name, table_type))
+    TOKIO_RUNTIME.block_on(modelardb.create(table_name, schema, error_bounds, generated_columns))
 }
 
 /// Converts the [`MapArray`] in `error_bounds_array` to a [`HashMap`]. If the value is positive, it
