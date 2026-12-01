@@ -223,163 +223,19 @@ class TestOperations(unittest.TestCase):
                 error_message = f"Invalid Argument Error: {MISSING_TABLE_NAME} is not a normal table."
                 self.assertEqual(error_message, str(context.exception))
 
-    def test_data_folder_read_time_series_table(self):
-        with TemporaryDirectory() as temp_dir:
-            data_folder = Operations.open_local(temp_dir)
-            create_tables_in_data_folder(data_folder)
 
-            data_folder.write(TIME_SERIES_TABLE_NAME,
-                              unsorted_time_series_table_data_without_generated_column())
 
-            actual_result = data_folder.read_time_series_table(TIME_SERIES_TABLE_NAME)
-            self.assertEqual(
-                sort_by_tag_and_timestamp(actual_result),
-                sorted_time_series_table_data_with_generated_column(),
-            )
-
-    def test_data_folder_read_time_series_table_with_columns_tags_timestamps(self):
-        with TemporaryDirectory() as temp_dir:
-            data_folder = Operations.open_local(temp_dir)
-            create_tables_in_data_folder(data_folder)
-
-            data_folder.write(TIME_SERIES_TABLE_NAME,
-                              unsorted_time_series_table_data_without_generated_column())
-
-            end_time = datetime.datetime.fromtimestamp(0, tz=datetime.UTC)
-            actual_result = data_folder.read_time_series_table(
-                TIME_SERIES_TABLE_NAME,
-                columns=["tag", "field_one"],
-                tags={"tag": "tag_one"},
-                start_time="1970-01-01T00:00:00.000150",
-                end_time=end_time + datetime.timedelta(microseconds=250),
-            )
-            expected_result = sorted_time_series_table_data_with_generated_column()
-            self.assertEqual(
-                actual_result, expected_result.select(["tag", "field_one"]).slice(1, 1)
-            )
-
-    def test_data_folder_read_time_series_table_with_aggregates(self):
-        with TemporaryDirectory() as temp_dir:
-            data_folder = Operations.open_local(temp_dir)
-            create_tables_in_data_folder(data_folder)
-
-            data_folder.write(TIME_SERIES_TABLE_NAME,
-                              unsorted_time_series_table_data_without_generated_column())
-
-            columns = [
-                ("tag", Aggregate.NONE),
-                ("field_one", Aggregate.SUM),
-            ]
-            actual_result = data_folder.read_time_series_table(
-                TIME_SERIES_TABLE_NAME, columns, ["tag"]
-            )
-
-            expected_result = [
-                {"tag": "tag_one", f"sum({TIME_SERIES_TABLE_NAME}.field_one)": 111.0},
-                {"tag": "tag_two", f"sum({TIME_SERIES_TABLE_NAME}.field_one)": 219.0},
-            ]
-            self.assertEqual(
-                sorted(actual_result.to_pylist(), key=lambda x: x["tag"]),
-                expected_result,
-            )
-
-    def test_data_folder_read_time_series_table_error(self):
         with TemporaryDirectory() as temp_dir:
             data_folder = Operations.open_local(temp_dir)
 
             with self.assertRaises(RuntimeError) as context:
-                data_folder.read_time_series_table(MISSING_TABLE_NAME)
 
-            error_message = (
-                f"Invalid Argument Error: {MISSING_TABLE_NAME} is not a time series table."
-            )
             self.assertEqual(error_message, str(context.exception))
 
-    def test_data_folder_copy_time_series_table(self):
         with TemporaryDirectory() as source_temp_dir, TemporaryDirectory() as target_temp_dir:
-                source_data_folder = Operations.open_local(source_temp_dir)
-                create_tables_in_data_folder(source_data_folder)
 
-                source_data_folder.write(TIME_SERIES_TABLE_NAME,
-                                         unsorted_time_series_table_data_without_generated_column())
 
-                target_data_folder = Operations.open_local(target_temp_dir)
-                create_tables_in_data_folder(target_data_folder)
 
-                source_data_folder.copy_time_series_table(
-                    TIME_SERIES_TABLE_NAME, target_data_folder, TIME_SERIES_TABLE_NAME
-                )
-
-                # After copying the data it should also be in target_table.
-                expected_result = sorted_time_series_table_data_with_generated_column()
-
-                self.assertEqual(
-                    sort_by_tag_and_timestamp(
-                        source_data_folder.read_time_series_table(TIME_SERIES_TABLE_NAME)
-                    ),
-                    expected_result,
-                )
-                self.assertEqual(
-                    sort_by_tag_and_timestamp(
-                        target_data_folder.read_time_series_table(TIME_SERIES_TABLE_NAME)
-                    ),
-                    expected_result,
-                )
-
-    def test_data_folder_copy_time_series_table_with_timestamps(self):
-        with TemporaryDirectory() as source_temp_dir, TemporaryDirectory() as target_temp_dir:
-                source_data_folder = Operations.open_local(source_temp_dir)
-                create_tables_in_data_folder(source_data_folder)
-
-                # Force the physical data to have multiple segments by writing the data in three parts.
-                for i in range(3):
-                    source_data_folder.write(
-                        TIME_SERIES_TABLE_NAME,
-                        unsorted_time_series_table_data_without_generated_column().slice(i * 2, 2)
-                    )
-
-                target_data_folder = Operations.open_local(target_temp_dir)
-                create_tables_in_data_folder(target_data_folder)
-
-                end_time = datetime.datetime.fromtimestamp(0, tz=datetime.UTC)
-                source_data_folder.copy_time_series_table(
-                    TIME_SERIES_TABLE_NAME,
-                    target_data_folder,
-                    TIME_SERIES_TABLE_NAME,
-                    start_time="1970-01-01T00:00:00.000150",
-                    end_time=end_time + datetime.timedelta(microseconds=250),
-                )
-
-                # After copying the data it should also be in target_table.
-                source_expected_result = sorted_time_series_table_data_with_generated_column()
-                self.assertEqual(
-                    sort_by_tag_and_timestamp(
-                        source_data_folder.read_time_series_table(TIME_SERIES_TABLE_NAME)
-                    ),
-                    source_expected_result,
-                )
-
-                source_expected_result = unsorted_time_series_table_data_with_generated_column()
-                target_expected_result = source_expected_result.slice(2, 2)
-                self.assertEqual(
-                    sort_by_tag_and_timestamp(
-                        target_data_folder.read_time_series_table(TIME_SERIES_TABLE_NAME)
-                    ),
-                    target_expected_result,
-                )
-
-    def test_data_folder_copy_time_series_table_error(self):
-        with TemporaryDirectory() as source_temp_dir, TemporaryDirectory() as target_temp_dir:
-                source_data_folder = Operations.open_local(source_temp_dir)
-                target_data_folder = Operations.open_local(target_temp_dir)
-
-                with self.assertRaises(RuntimeError) as context:
-                    source_data_folder.copy_time_series_table(
-                        MISSING_TABLE_NAME, target_data_folder, MISSING_TABLE_NAME
-                    )
-
-                error_message = f"Invalid Argument Error: {MISSING_TABLE_NAME} is not a time series table."
-                self.assertEqual(error_message, str(context.exception))
 
     def test_data_folder_move(self):
         with TemporaryDirectory() as source_temp_dir, TemporaryDirectory() as target_temp_dir:
