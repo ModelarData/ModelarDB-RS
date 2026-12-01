@@ -399,126 +399,44 @@ class TestOperations(unittest.TestCase):
             self.assertEqual(error_message, str(context.exception))
 
 
-def create_tables_in_data_folder(data_folder: Operations):
-    table_type = NormalTable(normal_table_schema())
-    data_folder.create(NORMAL_TABLE_NAME, table_type)
-
-    time_series_table_type = TimeSeriesTable(
-        time_series_table_query_schema(),
+def create_table_in_data_folder(data_folder: Operations):
+    data_folder.create(
+        TABLE_NAME,
+        table_query_schema(),
         {
-            "field_one": AbsoluteErrorBound(1),
-            "field_two": RelativeErrorBound(10),
+            "absolute_value": AbsoluteErrorBound(1),
+            "relative_value": RelativeErrorBound(5),
         },
-        {"field_three": "field_one + field_two"},
-    )
-    data_folder.create(TIME_SERIES_TABLE_NAME, time_series_table_type)
-
-
-def normal_table_schema() -> Schema:
-    return pyarrow.schema(
-        [
-            ("id", pyarrow.int32()),
-            ("name", pyarrow.string_view()),
-            ("age", pyarrow.int8()),
-            ("height", pyarrow.int16()),
-            ("weight", pyarrow.int16()),
-        ]
+        {"generated_value": "absolute_value + relative_value"},
     )
 
 
-def normal_table_data() -> RecordBatch:
-    schema = normal_table_schema()
-    return pyarrow.RecordBatch.from_pylist(
-        [{"id": 1, "name": "Mister Smith", "age": 25, "height": 193, "weight": 95}],
-        schema,
-    )
-
-
-def time_series_table_schema() -> Schema:
+def table_query_schema() -> Schema:
     return pyarrow.schema(
         [
             ("timestamp", pyarrow.timestamp("us")),
-            ("tag", pyarrow.string_view()),
-            ("field_one", pyarrow.float32()),
-            ("field_two", pyarrow.float32()),
+            ("absolute_value", pyarrow.float32()),
+            ("generated_value", pyarrow.float32()),
+            ("relative_value", pyarrow.float32()),
         ]
     )
 
 
-def time_series_table_query_schema() -> Schema:
-    return pyarrow.schema(
-        [
-            ("timestamp", pyarrow.timestamp("us")),
-            ("tag", pyarrow.string_view()),
-            ("field_one", pyarrow.float32()),
-            ("field_two", pyarrow.float32()),
-            ("field_three", pyarrow.float32()),
-        ]
+def table_query_record_batch() -> RecordBatch:
+    return pyarrow.RecordBatch.from_pydict(
+        {
+            "timestamp": [0, 1, 2],
+            "absolute_value": [0.0, 1.0, 2.0],
+            "generated_value": [0.0, 2.0, 4.0],
+            "relative_value": [0.0, 1.0, 2.0],
+        },
+        table_query_schema(),
     )
 
 
-def sorted_time_series_table_data_with_generated_column() -> RecordBatch:
-    unsorted_data = time_series_table_data()
-    sorted_data = sorted(unsorted_data, key=lambda row: (row["tag"], row["timestamp"]))
-    return pyarrow.RecordBatch.from_pylist(sorted_data,
-                                           time_series_table_query_schema())
+def table_stored_record_batch() -> RecordBatch:
+    return table_query_record_batch().drop_columns(["generated_value"])
 
-def unsorted_time_series_table_data_with_generated_column() -> RecordBatch:
-    unsorted_data = time_series_table_data()
-    return pyarrow.RecordBatch.from_pylist(unsorted_data,
-                                           time_series_table_query_schema())
 
-def unsorted_time_series_table_data_without_generated_column() -> RecordBatch:
-    unsorted_data = time_series_table_data()
-    return pyarrow.RecordBatch.from_pylist(unsorted_data,
-                                           time_series_table_schema())
-
-def time_series_table_data() -> RecordBatch:
-    return [
-            {
-                "timestamp": 100,
-                "field_one": 37.0,
-                "field_two": 37.0,
-                "tag": "tag_one",
-                "field_three": 74.0,
-                },
-            {
-                "timestamp": 100,
-                "field_one": 73.0,
-                "field_two": 73.0,
-                "tag": "tag_two",
-                "field_three": 146.0,
-                },
-            {
-                "timestamp": 200,
-                "field_one": 37.0,
-                "field_two": 37.0,
-                "tag": "tag_one",
-                "field_three": 74.0,
-                },
-            {
-                "timestamp": 200,
-                "field_one": 73.0,
-                "field_two": 73.0,
-                "tag": "tag_two",
-                "field_three": 146.0,
-                },
-            {
-                "timestamp": 300,
-                "field_one": 37.0,
-                "field_two": 37.0,
-                "tag": "tag_one",
-                "field_three": 74.0,
-                },
-            {
-                "timestamp": 300,
-                "field_one": 73.0,
-                "field_two": 73.0,
-                "tag": "tag_two",
-                "field_three": 146.0,
-                },
-            ]
-
-def sort_by_tag_and_timestamp(record_batch: RecordBatch) -> RecordBatch:
-    sorted_rows = sorted(record_batch.to_pylist(), key=lambda row: (row["tag"], row["timestamp"]))
-    return pyarrow.RecordBatch.from_pylist(sorted_rows, record_batch.schema)
+def files_in_table_folder(temp_dir: str) -> list[str]:
+    return os.listdir(os.path.join(temp_dir, "tables", TABLE_NAME))
