@@ -314,23 +314,25 @@ impl Operations for Client {
         )))
     }
 
-    /// Executes the SQL in `sql` and writes the result to the normal table with the name in
-    /// `target_table_name` in `target`. Note that if copying data to a time series table, the
-    /// data is compressed again. If the SQL could not be executed or the data could not be written
-    /// to the table, [`ModelarDbEmbeddedError`] is returned.
+    /// Executes the SQL in `sql` and writes the result to the table with the name in
+    /// `target_table_name` in `target` with [`Operations::write()`], so the error bounds of the
+    /// target table are applied to the result. If the SQL could not be executed or the result could
+    /// not be written to the target table, [`ModelarDbEmbeddedError`] is returned.
     async fn copy(
         &mut self,
         sql: &str,
         target: &mut dyn Operations,
         target_table_name: &str,
     ) -> Result<()> {
-        let mut record_batch_stream = self.read(sql).await?;
+        let record_batch_stream = self.read(sql).await?;
+        let record_batch = record_batch_stream_to_record_batch(record_batch_stream).await?;
 
-        while let Some(record_batch) = record_batch_stream.next().await {
-            target.write(target_table_name, record_batch?).await?;
+        // An empty result is not written since there is nothing to copy.
+        if record_batch.num_rows() == 0 {
+            return Ok(());
         }
 
-        Ok(())
+        target.write(target_table_name, record_batch).await
     }
 
     /// Reads data from the time series table with the table name in `table_name` and returns it as a
