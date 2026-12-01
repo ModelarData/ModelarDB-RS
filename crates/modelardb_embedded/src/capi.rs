@@ -378,11 +378,11 @@ unsafe fn create(
 
 /// Converts the [`MapArray`] in `error_bounds_array` to a [`HashMap`]. If the value is positive, it
 /// is interpreted as an absolute error bound, and if the value is negative, it is interpreted as a
-/// relative error bound. If no error bound is given for a column, it is stored losslessly.
-/// Assumes the error bound values are finite [`f32`]s.
+/// relative error bound. Returns [`ModelarDbEmbeddedError`] if a value is not a valid absolute or
+/// relative error bound.
 fn error_bounds_array_to_error_bounds(
     error_bounds_array: &MapArray,
-) -> HashMap<String, ErrorBound> {
+) -> Result<HashMap<String, ErrorBound>> {
     let error_bounds_array_entries = error_bounds_array.entries();
     let column_names = modelardb_types::array!(error_bounds_array_entries, 0, StringArray);
     let error_bounds_values = modelardb_types::array!(error_bounds_array_entries, 1, Float32Array);
@@ -393,16 +393,16 @@ fn error_bounds_array_to_error_bounds(
         let error_bound_value = error_bounds_values.value(index);
 
         let error_bound = if error_bound_value < 0.0 {
-            ErrorBound::try_new_relative(-error_bound_value)
-                .expect("error_bound_value should be a finite 32-bit floating point number.")
+            ErrorBound::try_new_relative(-error_bound_value)?
         } else {
-            ErrorBound::try_new_absolute(error_bound_value)
-                .expect("error_bound_value should be a finite 32-bit floating point number.")
+            ErrorBound::try_new_absolute(error_bound_value)?
         };
         error_bounds.insert(column_name.to_owned(), error_bound);
     }
 
-    error_bounds
+    Ok(error_bounds)
+}
+
 /// Converts the [`MapArray`] in `map_array` to a [`HashMap`].
 fn map_array_to_map_of_string_to_string(map_array: &MapArray) -> HashMap<String, String> {
     let entries = map_array.entries();
