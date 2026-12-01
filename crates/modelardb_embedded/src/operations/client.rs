@@ -335,10 +335,13 @@ impl Operations for Client {
         target.write(target_table_name, record_batch).await
     }
 
+    /// Moving data out of a node is not supported. Queries only read data the node has written to
+    /// disk, while a truncate also deletes the data in the memory of the node, so data that has
+    /// not been written to disk would be lost. [`ModelarDbEmbeddedError`] is always returned.
     async fn r#move(
         &mut self,
         _source_table_name: &str,
-        _target: &dyn Operations,
+        _target: &mut dyn Operations,
         _target_table_name: &str,
     ) -> Result<()> {
         Err(ModelarDbEmbeddedError::Unimplemented(
