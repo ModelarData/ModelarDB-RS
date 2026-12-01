@@ -197,53 +197,42 @@ class TestOperations(unittest.TestCase):
             error_message = "Invalid Argument Error: The source and target cannot be the same data folder or client."
             self.assertEqual(error_message, str(context.exception))
 
-        with TemporaryDirectory() as source_temp_dir, TemporaryDirectory() as target_temp_dir:
-
-
-
-
     def test_data_folder_move(self):
         with TemporaryDirectory() as source_temp_dir, TemporaryDirectory() as target_temp_dir:
-                source_data_folder = Operations.open_local(source_temp_dir)
-                create_tables_in_data_folder(source_data_folder)
+            source_data_folder = Operations.open_local(source_temp_dir)
+            create_table_in_data_folder(source_data_folder)
+            source_data_folder.write(TABLE_NAME, table_stored_record_batch())
 
-                source_data_folder.write(TIME_SERIES_TABLE_NAME,
-                                         unsorted_time_series_table_data_without_generated_column())
+            target_data_folder = Operations.open_local(target_temp_dir)
+            create_table_in_data_folder(target_data_folder)
 
-                target_data_folder = Operations.open_local(target_temp_dir)
-                create_tables_in_data_folder(target_data_folder)
+            source_data_folder.move(TABLE_NAME, target_data_folder, TABLE_NAME)
 
-                source_data_folder.move(
-                    TIME_SERIES_TABLE_NAME, target_data_folder, TIME_SERIES_TABLE_NAME
-                )
-
-                self.assertEqual(
-                    source_data_folder.read_time_series_table(TIME_SERIES_TABLE_NAME).num_rows, 0
-                )
-
-                expected_result = sorted_time_series_table_data_with_generated_column()
-                self.assertEqual(
-                    sort_by_tag_and_timestamp(
-                        target_data_folder.read_time_series_table(TIME_SERIES_TABLE_NAME)
-                    ),
-                    expected_result,
-                )
+            sql = f"SELECT * FROM {TABLE_NAME}"
+            self.assertEqual(source_data_folder.read(sql).num_rows, 0)
+            self.assertEqual(target_data_folder.read(sql), table_query_record_batch())
 
     def test_data_folder_move_error(self):
         with TemporaryDirectory() as source_temp_dir, TemporaryDirectory() as target_temp_dir:
-                source_data_folder = Operations.open_local(source_temp_dir)
-                target_data_folder = Operations.open_local(target_temp_dir)
+            source_data_folder = Operations.open_local(source_temp_dir)
+            target_data_folder = Operations.open_local(target_temp_dir)
 
-                with self.assertRaises(RuntimeError) as context:
-                    source_data_folder.move(
-                        MISSING_TABLE_NAME, target_data_folder, MISSING_TABLE_NAME
-                    )
+            with self.assertRaises(RuntimeError) as context:
+                source_data_folder.move(MISSING_TABLE_NAME, target_data_folder, MISSING_TABLE_NAME)
 
-                error_message = (
-                    f"Invalid Argument Error: {MISSING_TABLE_NAME} and {MISSING_TABLE_NAME} are not both "
-                    f"normal tables or time series tables."
-                )
-                self.assertEqual(error_message, str(context.exception))
+            error_message = f"Invalid Argument Error: Table with name '{MISSING_TABLE_NAME}' does not exist."
+            self.assertEqual(error_message, str(context.exception))
+
+    def test_data_folder_move_to_same_data_folder_error(self):
+        with TemporaryDirectory() as temp_dir:
+            data_folder = Operations.open_local(temp_dir)
+            create_table_in_data_folder(data_folder)
+
+            with self.assertRaises(RuntimeError) as context:
+                data_folder.move(TABLE_NAME, data_folder, TABLE_NAME)
+
+            error_message = "Invalid Argument Error: The source and target cannot be the same data folder or client."
+            self.assertEqual(error_message, str(context.exception))
 
     def test_data_folder_truncate(self):
         with TemporaryDirectory() as temp_dir:
