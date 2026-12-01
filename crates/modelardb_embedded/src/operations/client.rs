@@ -46,7 +46,6 @@ use tonic::{Request, Status, Streaming};
 
 use crate::error::{ModelarDbEmbeddedError, Result};
 use crate::operations::{ModelarDBType, Operations, try_new_table_metadata};
-use crate::record_batch_stream_to_record_batch;
 
 /// Client for connecting to ModelarDB Apache Arrow Flight servers.
 #[derive(Clone)]
@@ -312,27 +311,6 @@ impl Operations for Client {
             Arc::new(Schema::empty()),
             record_batch_stream.map_err(|error| DataFusionError::Execution(error.to_string())),
         )))
-    }
-
-    /// Executes the SQL in `sql` and writes the result to the table with the name in
-    /// `target_table_name` in `target` with [`Operations::write()`], so the error bounds of the
-    /// target table are applied to the result. If the SQL could not be executed or the result could
-    /// not be written to the target table, [`ModelarDbEmbeddedError`] is returned.
-    async fn copy(
-        &mut self,
-        sql: &str,
-        target: &mut dyn Operations,
-        target_table_name: &str,
-    ) -> Result<()> {
-        let record_batch_stream = self.read(sql).await?;
-        let record_batch = record_batch_stream_to_record_batch(record_batch_stream).await?;
-
-        // An empty result is not written since there is nothing to copy.
-        if record_batch.num_rows() == 0 {
-            return Ok(());
-        }
-
-        target.write(target_table_name, record_batch).await
     }
 
     /// Moving data out of a node is not supported. Queries only read data the node has written to

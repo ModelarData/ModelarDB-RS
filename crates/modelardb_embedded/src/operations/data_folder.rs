@@ -39,7 +39,6 @@ use modelardb_types::types::{ErrorBound, TableMetadata};
 
 use crate::error::{ModelarDbEmbeddedError, Result};
 use crate::operations::{ModelarDBType, Operations, try_new_table_metadata};
-use crate::record_batch_stream_to_record_batch;
 
 /// [`DataSink`] that rejects INSERT statements passed to [`DataFolder::read()`].
 pub struct DataFolderDataSink {
@@ -205,27 +204,6 @@ impl Operations for DataFolder {
             .map_err(|error| error.into())
     }
 
-    /// Executes the SQL in `sql` and writes the result to the table with the name in
-    /// `target_table_name` in `target` with [`Operations::write()`], so the error bounds of the
-    /// target table are applied to the result. If the SQL could not be executed or the result could
-    /// not be written to the target table, [`ModelarDbEmbeddedError`] is returned.
-    async fn copy(
-        &mut self,
-        sql: &str,
-        target: &mut dyn Operations,
-        target_table_name: &str,
-    ) -> Result<()> {
-        let record_batch_stream = self.read(sql).await?;
-        let record_batch = record_batch_stream_to_record_batch(record_batch_stream).await?;
-
-        // An empty result is not written since there is nothing to copy.
-        if record_batch.num_rows() == 0 {
-            return Ok(());
-        }
-
-        target.write(target_table_name, record_batch).await
-    }
-
     /// Move all data from the table with the name in `source_table_name` in `self` to the table
     /// with the name in `target_table_name` in `target` by writing the stored columns to `target`
     /// with [`Operations::write()`] and then removing the files that were written from the source
@@ -385,6 +363,8 @@ mod tests {
     use modelardb_test::table::{self, TABLE_NAME, files_in_table_folder};
     use modelardb_types::types::{ArrowTimestamp, ArrowValue, TimestampArray, ValueArray};
     use tempfile::TempDir;
+
+    use crate::record_batch_stream_to_record_batch;
 
     const MISSING_TABLE_NAME: &str = "missing_table";
     const LOSSLESS_TABLE_NAME: &str = "lossless_table";

@@ -33,6 +33,7 @@ use modelardb_storage::parser::tokenize_and_parse_sql_expression;
 use modelardb_types::types::{ColumnMetadata, ErrorBound, GeneratedColumn, TableMetadata};
 
 use crate::error::{ModelarDbEmbeddedError, Result};
+use crate::record_batch_stream_to_record_batch;
 
 /// Different types of ModelarDB instances that the Operations API can interact with.
 #[derive(Debug)]
@@ -95,14 +96,26 @@ pub trait Operations: Sync + Send {
     async fn read(&mut self, sql: &str) -> Result<Pin<Box<dyn RecordBatchStream + Send>>>;
 
     /// Executes the SQL in `sql` and writes the result to the table with the name in
-    /// `target_table_name` in `target`. The error bounds of the target table are applied to the
-    /// result, so data copied from a table with error bounds can deviate more than either bound.
+    /// `target_table_name` in `target` with [`Operations::write()`]. The error bounds of the target
+    /// table are applied to the result, so data copied from a table with error bounds can deviate
+    /// more than either bound. If the SQL could not be executed or the result could not be written
+    /// to the target table, [`ModelarDbEmbeddedError`] is returned.
     async fn copy(
         &mut self,
         sql: &str,
         target: &mut dyn Operations,
         target_table_name: &str,
-    ) -> Result<()>;
+    ) -> Result<()> {
+        let record_batch_stream = self.read(sql).await?;
+        let record_batch = record_batch_stream_to_record_batch(record_batch_stream).await?;
+
+        // An empty result is not written since there is nothing to copy.
+        if record_batch.num_rows() == 0 {
+            return Ok(());
+        }
+
+        target.write(target_table_name, record_batch).await
+    }
 
     /// Move all data from the table with the name in `source_table_name` in `self` to the table
     /// with the name in `target_table_name` in `target` by writing the stored columns to `target`
