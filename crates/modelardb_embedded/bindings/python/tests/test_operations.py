@@ -102,13 +102,9 @@ class TestOperations(unittest.TestCase):
     def test_data_folder_schema(self):
         with TemporaryDirectory() as temp_dir:
             data_folder = Operations.open_local(temp_dir)
-            create_tables_in_data_folder(data_folder)
+            create_table_in_data_folder(data_folder)
 
-            actual_normal_table_schema = data_folder.schema(NORMAL_TABLE_NAME)
-            self.assertEqual(actual_normal_table_schema, normal_table_schema())
-
-            actual_time_series_table_schema = data_folder.schema(TIME_SERIES_TABLE_NAME)
-            self.assertEqual(actual_time_series_table_schema, time_series_table_query_schema())
+            self.assertEqual(data_folder.schema(TABLE_NAME), table_query_schema())
 
     def test_data_folder_schema_error(self):
         with TemporaryDirectory() as temp_dir:
@@ -117,9 +113,7 @@ class TestOperations(unittest.TestCase):
             with self.assertRaises(RuntimeError) as context:
                 data_folder.schema(MISSING_TABLE_NAME)
 
-            error_message = (
-                f"Invalid Argument Error: {MISSING_TABLE_NAME} is not a table."
-            )
+            error_message = f"Invalid Argument Error: Table with name '{MISSING_TABLE_NAME}' does not exist."
             self.assertEqual(error_message, str(context.exception))
 
     def test_data_folder_write(self):
