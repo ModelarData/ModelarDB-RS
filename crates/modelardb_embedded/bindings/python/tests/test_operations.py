@@ -119,26 +119,21 @@ class TestOperations(unittest.TestCase):
     def test_data_folder_write(self):
         with TemporaryDirectory() as temp_dir:
             data_folder = Operations.open_local(temp_dir)
-            create_tables_in_data_folder(data_folder)
+            create_table_in_data_folder(data_folder)
 
-            time_series_table_folder = os.path.join(temp_dir, "tables", TIME_SERIES_TABLE_NAME)
-            self.assertEqual(len(os.listdir(time_series_table_folder)), 1)
+            self.assertEqual(len(files_in_table_folder(temp_dir)), 1)
+            data_folder.write(TABLE_NAME, table_stored_record_batch())
 
-            data_folder.write(TIME_SERIES_TABLE_NAME,
-                              unsorted_time_series_table_data_without_generated_column())
-            self.assertEqual(len(os.listdir(time_series_table_folder)), 3)
+            self.assertEqual(len(files_in_table_folder(temp_dir)), 2)
 
     def test_data_folder_write_error(self):
         with TemporaryDirectory() as temp_dir:
             data_folder = Operations.open_local(temp_dir)
 
             with self.assertRaises(RuntimeError) as context:
-                data_folder.write(MISSING_TABLE_NAME,
-                                  unsorted_time_series_table_data_without_generated_column())
+                data_folder.write(MISSING_TABLE_NAME, table_stored_record_batch())
 
-            error_message = (
-                f"Invalid Argument Error: {MISSING_TABLE_NAME} is not a table."
-            )
+            error_message = f"Invalid Argument Error: Table with name '{MISSING_TABLE_NAME}' does not exist."
             self.assertEqual(error_message, str(context.exception))
 
     def test_data_folder_read(self):
