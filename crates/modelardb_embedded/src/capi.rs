@@ -838,6 +838,30 @@ pub unsafe extern "C" fn modelardb_embedded_error() -> *const c_char {
     })
 }
 
+/// Returns a [`&mut dyn Operations`] for `maybe_source_operations_ptr` and one for
+/// `maybe_target_operations_ptr` as described in [`c_void_to_operations()`]. Returns
+/// [`ModelarDbEmbeddedError`] if the pointers are equal, since that would create two mutable
+/// references to the same [`DataFolder`] or [`Client`].
+unsafe fn c_void_to_source_and_target_operations<'a>(
+    maybe_source_operations_ptr: *mut c_void,
+    is_source_data_folder: bool,
+    maybe_target_operations_ptr: *mut c_void,
+    is_target_data_folder: bool,
+) -> Result<(&'a mut dyn Operations, &'a mut dyn Operations)> {
+    if maybe_source_operations_ptr == maybe_target_operations_ptr {
+        return Err(ModelarDbEmbeddedError::InvalidArgument(
+            "The source and target cannot be the same data folder or client.".to_owned(),
+        ));
+    }
+
+    let source =
+        unsafe { c_void_to_operations(maybe_source_operations_ptr, is_source_data_folder)? };
+    let target =
+        unsafe { c_void_to_operations(maybe_target_operations_ptr, is_target_data_folder)? };
+
+    Ok((source, target))
+}
+
 /// Returns a [`&mut DataFolder`] if `maybe_operations_ptr` is a valid pointer to a [`DataFolder`]
 /// or a [`&mut Client`] if `maybe_operations_ptr` is a valid pointer to a [`Client`]. Returns
 /// [`ModelarDbEmbeddedError`] if `maybe_operations_ptr` is null or unaligned. Assumes that multiple
