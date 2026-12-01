@@ -37,7 +37,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use modelardb_auth::BearerInterceptor;
 use modelardb_types::flight::protocol;
 use modelardb_types::functions;
-use modelardb_types::types::Node;
+use modelardb_types::types::{ErrorBound, Node};
 use prost::Message;
 use prost::bytes::Bytes;
 use tonic::codegen::InterceptedService;
@@ -45,11 +45,8 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Status, Streaming};
 
 use crate::error::{ModelarDbEmbeddedError, Result};
-use crate::operations::{
-    ModelarDBType, Operations, generate_read_time_series_table_sql,
-    try_new_time_series_table_metadata,
-};
-use crate::{Aggregate, TableType};
+use crate::operations::{ModelarDBType, Operations, try_new_table_metadata};
+use crate::record_batch_stream_to_record_batch;
 
 /// Client for connecting to ModelarDB Apache Arrow Flight servers.
 #[derive(Clone)]
@@ -214,30 +211,23 @@ impl Operations for Client {
         ModelarDBType::from_str(str::from_utf8(&bytes)?)
     }
 
-    /// Creates a table with the name in `table_name` and the information in `table_type`. If the
-    /// table already exists or if the table could not be created, [`ModelarDbEmbeddedError`] is
-    /// returned.
-    async fn create(&mut self, table_name: &str, table_type: TableType) -> Result<()> {
-        // Convert the table metadata to a protobuf message that can be sent to ModelarDB.
-        let protobuf_bytes = match table_type {
-            TableType::NormalTable(schema) => {
-                modelardb_types::flight::encode_and_serialize_normal_table_metadata(
-                    table_name, &schema,
-                )?
-            }
-            TableType::TimeSeriesTable(schema, error_bounds, generated_columns) => {
-                let time_series_table_metadata = try_new_time_series_table_metadata(
-                    table_name,
-                    schema.clone(),
-                    error_bounds,
-                    generated_columns,
-                )?;
-
-                modelardb_types::flight::encode_and_serialize_time_series_table_metadata(
-                    &time_series_table_metadata,
-                )?
-            }
-        };
+    /// Creates a table with the name in `table_name`, the columns in `schema`, the error bounds in
+    /// `error_bounds`, and the generated column expressions in `generated_columns`. If the metadata
+    /// of the table is invalid, the table already exists, or the table could not be created,
+    /// [`ModelarDbEmbeddedError`] is returned.
+    async fn create(
+        &mut self,
+        table_name: &str,
+        schema: Schema,
+        error_bounds: HashMap<String, ErrorBound>,
+        generated_columns: HashMap<String, String>,
+    ) -> Result<()> {
+        // The metadata is validated before it is sent, so the same errors are returned as for a
+        // data folder.
+        let table_metadata =
+            try_new_table_metadata(table_name, schema, error_bounds, generated_columns)?;
+        let protobuf_bytes =
+            modelardb_types::flight::encode_and_serialize_table_metadata(&table_metadata)?;
 
         self.send_action("CreateTable", protobuf_bytes).await?;
 
