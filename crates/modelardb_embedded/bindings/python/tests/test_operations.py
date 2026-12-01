@@ -279,24 +279,17 @@ class TestOperations(unittest.TestCase):
     def test_data_folder_vacuum(self):
         with TemporaryDirectory() as temp_dir:
             data_folder = Operations.open_local(temp_dir)
-            create_tables_in_data_folder(data_folder)
+            create_table_in_data_folder(data_folder)
+            data_folder.write(TABLE_NAME, table_stored_record_batch())
+            data_folder.truncate(TABLE_NAME)
 
-            data_folder.write(TIME_SERIES_TABLE_NAME,
-                              unsorted_time_series_table_data_without_generated_column())
-            data_folder.truncate(TIME_SERIES_TABLE_NAME)
+            # The file should still exist on disk even though it is no longer active.
+            self.assertEqual(len(files_in_table_folder(temp_dir)), 2)
 
-            # The files should still exist on disk even though they are no longer active.
-            folder_path = os.path.join(
-                temp_dir, "tables", TIME_SERIES_TABLE_NAME, "field_column=2", "tag=tag_one"
-            )
-            file_count = len(os.listdir(folder_path))
-            self.assertEqual(file_count, 1)
+            data_folder.vacuum(TABLE_NAME, retention_period_in_seconds=0)
 
-            data_folder.vacuum(TIME_SERIES_TABLE_NAME, retention_period_in_seconds=0)
-
-            # No files should remain in the tag folder.
-            file_count = len(os.listdir(folder_path))
-            self.assertEqual(file_count, 0)
+            # Only the Delta Lake log should remain in the table folder.
+            self.assertEqual(files_in_table_folder(temp_dir), ["_delta_log"])
 
     def test_data_folder_vacuum_error(self):
         with TemporaryDirectory() as temp_dir:
