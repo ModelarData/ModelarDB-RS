@@ -258,15 +258,13 @@ class TestOperations(unittest.TestCase):
     def test_data_folder_drop(self):
         with TemporaryDirectory() as temp_dir:
             data_folder = Operations.open_local(temp_dir)
-            create_tables_in_data_folder(data_folder)
-            self.assertTrue(TIME_SERIES_TABLE_NAME in data_folder.tables())
+            create_table_in_data_folder(data_folder)
+            self.assertEqual(data_folder.tables(), [TABLE_NAME])
 
-            data_folder.drop(TIME_SERIES_TABLE_NAME)
+            data_folder.drop(TABLE_NAME)
 
-            self.assertFalse(
-                os.path.exists(os.path.join(temp_dir, "tables", TIME_SERIES_TABLE_NAME))
-            )
-            self.assertFalse(TIME_SERIES_TABLE_NAME in data_folder.tables())
+            self.assertFalse(os.path.exists(os.path.join(temp_dir, "tables", TABLE_NAME)))
+            self.assertEqual(data_folder.tables(), [])
 
     def test_data_folder_drop_error(self):
         with TemporaryDirectory() as temp_dir:
@@ -275,10 +273,7 @@ class TestOperations(unittest.TestCase):
             with self.assertRaises(RuntimeError) as context:
                 data_folder.drop(MISSING_TABLE_NAME)
 
-            error_message = (
-                f"ModelarDB Storage Error: Invalid Argument Error: Table with name '{MISSING_TABLE_NAME}' "
-                f"does not exist."
-            )
+            error_message = f"Invalid Argument Error: Table with name '{MISSING_TABLE_NAME}' does not exist."
             self.assertEqual(error_message, str(context.exception))
 
     def test_data_folder_vacuum(self):
