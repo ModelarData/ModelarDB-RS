@@ -585,24 +585,27 @@ unsafe fn read(
 }
 
 /// Executes the SQL in `sql_ptr` in the [`DataFolder`] or [`Client`] in `maybe_source_operations_ptr`
-/// and copies the result to the normal table in `maybe_target_operations_ptr`. Assumes
-/// `maybe_source_operations_ptr` points to a [`DataFolder`] or [`Client`]; `sql_ptr` points to a valid
-/// C string; `maybe_target_operations_ptr` points to a [`DataFolder`] or [`Client`]; and
-/// `target_table_name_ptr` points to a valid C string.
+/// and copies the result to the table with the name in `target_table_name_ptr` in the
+/// [`DataFolder`] or [`Client`] in `maybe_target_operations_ptr`. Duplicate data is not dropped.
+/// Assumes `maybe_source_operations_ptr` points to a [`DataFolder`] or [`Client`]; `sql_ptr` points
+/// to a valid C string; `maybe_target_operations_ptr` points to a different [`DataFolder`] or
+/// [`Client`]; and `target_table_name_ptr` points to a valid C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn modelardb_embedded_copy(
     maybe_source_operations_ptr: *mut c_void,
-    is_data_folder: bool,
+    is_source_data_folder: bool,
     sql_ptr: *const c_char,
     maybe_target_operations_ptr: *mut c_void,
+    is_target_data_folder: bool,
     target_table_name_ptr: *const c_char,
 ) -> c_int {
     let maybe_unit = unsafe {
         copy(
             maybe_source_operations_ptr,
-            is_data_folder,
+            is_source_data_folder,
             sql_ptr,
             maybe_target_operations_ptr,
+            is_target_data_folder,
             target_table_name_ptr,
         )
     };
@@ -613,25 +616,24 @@ pub unsafe extern "C" fn modelardb_embedded_copy(
 /// See documentation for [`modelardb_embedded_copy()`].
 unsafe fn copy(
     maybe_source_operations_ptr: *mut c_void,
-    is_data_folder: bool,
+    is_source_data_folder: bool,
     sql_ptr: *const c_char,
     maybe_target_operations_ptr: *mut c_void,
+    is_target_data_folder: bool,
     target_table_name_ptr: *const c_char,
 ) -> Result<()> {
-    let source = unsafe { c_void_to_operations(maybe_source_operations_ptr, is_data_folder)? };
+    let (source, target) = unsafe {
+        c_void_to_source_and_target_operations(
+            maybe_source_operations_ptr,
+            is_source_data_folder,
+            maybe_target_operations_ptr,
+            is_target_data_folder,
+        )?
+    };
     let sql = unsafe { c_char_ptr_to_str(sql_ptr)? };
-
-    let target = unsafe { c_void_to_operations(maybe_target_operations_ptr, is_data_folder)? };
     let target_table_name = unsafe { c_char_ptr_to_str(target_table_name_ptr)? };
 
     TOKIO_RUNTIME.block_on(source.copy(sql, target, target_table_name))
-}
-
-            maybe_source_operations_ptr,
-            maybe_target_operations_ptr,
-    };
-    let target_table_name = unsafe { c_char_ptr_to_str(target_table_name_ptr)? };
-
 }
 
 /// Move all data from the table with the name in `source_table_name_ptr` in the [`DataFolder`] or
