@@ -335,48 +335,6 @@ impl Operations for Client {
         target.write(target_table_name, record_batch).await
     }
 
-    /// Reads data from the time series table with the table name in `table_name` and returns it as a
-    /// [`RecordBatchStream`]. The remaining parameters optionally specify which subset of the data
-    /// to read. If the data could not be read from the table, [`ModelarDbEmbeddedError`] is
-    /// returned.
-    async fn read_time_series_table(
-        &mut self,
-        table_name: &str,
-        columns: &[(String, Aggregate)],
-        group_by: &[String],
-        maybe_start_time: Option<&str>,
-        maybe_end_time: Option<&str>,
-        tags: HashMap<String, String>,
-    ) -> Result<Pin<Box<dyn RecordBatchStream + Send>>> {
-        let schema = self.schema(table_name).await?;
-
-        let sql = generate_read_time_series_table_sql(
-            table_name,
-            &schema,
-            columns,
-            group_by,
-            maybe_start_time,
-            maybe_end_time,
-            tags,
-        );
-
-        self.read(&sql).await
-    }
-
-    async fn copy_time_series_table(
-        &self,
-        _source_table_name: &str,
-        _target: &dyn Operations,
-        _target_table_name: &str,
-        _maybe_start_time: Option<&str>,
-        _maybe_end_time: Option<&str>,
-        _tags: HashMap<String, String>,
-    ) -> Result<()> {
-        Err(ModelarDbEmbeddedError::Unimplemented(
-            "The ModelarDB client does not support copying time series tables.".to_owned(),
-        ))
-    }
-
     async fn r#move(
         &mut self,
         _source_table_name: &str,
