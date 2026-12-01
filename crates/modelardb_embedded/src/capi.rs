@@ -888,6 +888,17 @@ unsafe fn c_char_ptr_to_str<'a>(maybe_cstr_ptr: *const c_char) -> Result<&'a str
     }
 }
 
+/// Returns a reference to a [`&str`] if `maybe_cstr_ptr` is a valid pointer to a [`CStr`] in UTF-8.
+/// Returns [`None`] if `maybe_cstr_ptr` is null and [`ModelarDbEmbeddedError`] if `maybe_cstr_ptr`
+/// is unaligned or if the string is not UTF-8.
+unsafe fn c_char_ptr_to_maybe_str<'a>(maybe_cstr_ptr: *const c_char) -> Result<Option<&'a str>> {
+    if maybe_cstr_ptr.is_null() {
+        Ok(None)
+    } else {
+        unsafe { c_char_ptr_to_str(maybe_cstr_ptr).map(Some) }
+    }
+}
+
 /// Create a [`StructArray`] from `struct_array_ptr` and `struct_array_schema_ptr` and convert it to
 /// a [`RecordBatch`]. A non-zero value is returned with the following meaning if an error occurs:
 /// 1. Failed to read an array from `struct_array_ptr` and `struct_array_schema_ptr`.
