@@ -495,28 +495,27 @@ unsafe fn schema(
     Ok(())
 }
 
-/// Writes the data in `uncompressed_struct_array_ptr` and `uncompressed_struct_array_schema_ptr`
-/// to the table with the table name in `table_name_ptr` in the [`DataFolder`] or [`Client`] in
-/// `maybe_operations_ptr`. Assumes `maybe_operations_ptr` points to a [`DataFolder`] or [`Client`];
-/// `table_name_ptr` points to a valid C string; `uncompressed_struct_array_ptr` is a valid pointer
-/// to enough memory for an Apache Arrow C Data Interface Array; and
-/// `uncompressed_struct_array_schema_ptr` is a valid pointer to enough memory for an Apache Arrow C
-/// Data Interface Schema.
+/// Writes the data in `struct_array_ptr` and `struct_array_schema_ptr` to the table with the table
+/// name in `table_name_ptr` in the [`DataFolder`] or [`Client`] in `maybe_operations_ptr`. Assumes
+/// `maybe_operations_ptr` points to a [`DataFolder`] or [`Client`]; `table_name_ptr` points to a
+/// valid C string; `struct_array_ptr` is a valid pointer to enough memory for an Apache Arrow C
+/// Data Interface Array; and `struct_array_schema_ptr` is a valid pointer to enough memory for an
+/// Apache Arrow C Data Interface Schema.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn modelardb_embedded_write(
     maybe_operations_ptr: *mut c_void,
     is_data_folder: bool,
     table_name_ptr: *const c_char,
-    uncompressed_struct_array_ptr: *const FFI_ArrowArray,
-    uncompressed_struct_array_schema_ptr: *const FFI_ArrowSchema,
+    struct_array_ptr: *const FFI_ArrowArray,
+    struct_array_schema_ptr: *const FFI_ArrowSchema,
 ) -> c_int {
     let maybe_unit = unsafe {
         write(
             maybe_operations_ptr,
             is_data_folder,
             table_name_ptr,
-            uncompressed_struct_array_ptr,
-            uncompressed_struct_array_schema_ptr,
+            struct_array_ptr,
+            struct_array_schema_ptr,
         )
     };
 
@@ -528,20 +527,16 @@ unsafe fn write(
     maybe_operations_ptr: *mut c_void,
     is_data_folder: bool,
     table_name_ptr: *const c_char,
-    uncompressed_struct_array_ptr: *const FFI_ArrowArray,
-    uncompressed_struct_array_schema_ptr: *const FFI_ArrowSchema,
+    struct_array_ptr: *const FFI_ArrowArray,
+    struct_array_schema_ptr: *const FFI_ArrowSchema,
 ) -> Result<()> {
     let modelardb = unsafe { c_void_to_operations(maybe_operations_ptr, is_data_folder)? };
     let table_name = unsafe { c_char_ptr_to_str(table_name_ptr)? };
 
-    let uncompressed_data = unsafe {
-        pointers_to_record_batch(
-            uncompressed_struct_array_ptr,
-            uncompressed_struct_array_schema_ptr,
-        )?
-    };
+    let record_batch =
+        unsafe { pointers_to_record_batch(struct_array_ptr, struct_array_schema_ptr)? };
 
-    TOKIO_RUNTIME.block_on(modelardb.write(table_name, uncompressed_data))
+    TOKIO_RUNTIME.block_on(modelardb.write(table_name, record_batch))
 }
 
 /// Executes the SQL in `sql_ptr` in the [`DataFolder`] or [`Client`] in `maybe_operations_ptr` and
