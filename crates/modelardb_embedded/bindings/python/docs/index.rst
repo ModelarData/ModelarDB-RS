@@ -27,7 +27,6 @@ API
    api/error_bound
    api/ffi_array
    api/operations
-   api/table
 
 
 .. Prevents the indices from being generated in the LaTeX documentation.
