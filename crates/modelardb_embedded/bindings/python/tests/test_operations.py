@@ -20,7 +20,6 @@ as Python exceptions. The errors themselves are already tested in the Rust
 implementation, so the specific error raised does not matter.
 """
 
-import datetime
 import os
 import unittest
 from tempfile import TemporaryDirectory
@@ -30,24 +29,21 @@ from pyarrow import RecordBatch, Schema
 
 from modelardb import (
     AbsoluteErrorBound,
-    Aggregate,
     ModelarDBType,
-    NormalTable,
     Operations,
     RelativeErrorBound,
-    TimeSeriesTable,
 )
 
-NORMAL_TABLE_NAME = "normal_table"
-TIME_SERIES_TABLE_NAME = "time_series_table"
+TABLE_NAME = "test_table"
 MISSING_TABLE_NAME = "missing_table"
+MISSING_COLUMN_NAME = "missing_column"
 
 
 class TestOperations(unittest.TestCase):
     def test_data_folder_init(self):
         with TemporaryDirectory() as temp_dir:
             data_folder = Operations.open_local(temp_dir)
-            create_tables_in_data_folder(data_folder)
+            create_table_in_data_folder(data_folder)
 
             new_data_folder = Operations.open_local(temp_dir)
             self.assertEqual(data_folder.tables(), new_data_folder.tables())
@@ -58,52 +54,44 @@ class TestOperations(unittest.TestCase):
 
             self.assertEqual(data_folder.modelardb_type(), ModelarDBType.DataFolder)
 
-    def test_data_folder_create_normal_table(self):
+    def test_data_folder_create(self):
         with TemporaryDirectory() as temp_dir:
             data_folder = Operations.open_local(temp_dir)
 
-            table_folder = os.path.join(temp_dir, "tables", NORMAL_TABLE_NAME)
+            table_folder = os.path.join(temp_dir, "tables", TABLE_NAME)
             self.assertFalse(os.path.exists(table_folder))
 
-            data_folder.create(NORMAL_TABLE_NAME, NormalTable(normal_table_schema()))
+            create_table_in_data_folder(data_folder)
 
-            self.assertTrue(os.path.exists(table_folder))
-            self.assertEqual(len(os.listdir(table_folder)), 1)
-
-    def test_data_folder_create_time_series_table(self):
-        with TemporaryDirectory() as temp_dir:
-            data_folder = Operations.open_local(temp_dir)
-
-            expected_schema = time_series_table_query_schema()
-            time_series_table_type = TimeSeriesTable(
-                expected_schema,
-                {
-                    "field_one": AbsoluteErrorBound(1),
-                    "field_two": RelativeErrorBound(10),
-                },
-                {"field_three": "field_one + field_two"},
-            )
-
-            time_series_table_folder = os.path.join(temp_dir, "tables", TIME_SERIES_TABLE_NAME)
-            self.assertFalse(os.path.exists(time_series_table_folder))
-
-            data_folder.create(TIME_SERIES_TABLE_NAME, time_series_table_type)
-
-            self.assertTrue(os.path.exists(time_series_table_folder))
-            self.assertEqual(len(os.listdir(time_series_table_folder)), 1)
+            self.assertEqual(files_in_table_folder(temp_dir), ["_delta_log"])
+            self.assertEqual(data_folder.tables(), [TABLE_NAME])
 
     def test_data_folder_create_error(self):
         with TemporaryDirectory() as temp_dir:
             data_folder = Operations.open_local(temp_dir)
 
             with self.assertRaises(RuntimeError) as context:
-                data_folder.create(NORMAL_TABLE_NAME, NormalTable(pyarrow.schema([])))
+                data_folder.create(
+                    TABLE_NAME,
+                    table_query_schema(),
+                    {MISSING_COLUMN_NAME: AbsoluteErrorBound(1)},
+                )
 
-            error_message = (
-                "ModelarDB Storage Error: Delta Lake Error: Generic error: At least one column must be "
-                "defined to create a table."
-            )
+            error_message = f"Invalid Argument Error: The schema does not contain '{MISSING_COLUMN_NAME}'."
             self.assertEqual(error_message, str(context.exception))
+            self.assertEqual(data_folder.tables(), [])
+
+    def test_data_folder_create_with_invalid_error_bound(self):
+        with TemporaryDirectory() as temp_dir:
+            data_folder = Operations.open_local(temp_dir)
+
+            with self.assertRaises(ValueError) as context:
+                data_folder.create(TABLE_NAME, table_query_schema(), {"absolute_value": 1.0})
+
+            )
+            error_message = "An error bound must be an AbsoluteErrorBound or a RelativeErrorBound."
+            self.assertEqual(error_message, str(context.exception))
+            self.assertEqual(data_folder.tables(), [])
 
     def test_data_folder_tables(self):
         with TemporaryDirectory() as temp_dir:
