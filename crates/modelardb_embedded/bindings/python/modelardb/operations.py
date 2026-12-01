@@ -409,30 +409,31 @@ class Operations:
         return batch_ffi.array()
 
     def copy(self, sql: str, target: Self, target_table_name: str):
-        """Executes an `sql` statement and copies the result to the normal
-        table with `target_table_name` in `target`. Data can be copied from
-        both normal tables and time series tables but only to normal tables. Duplicate
-        data is not dropped. This is to not lossy compress data multiple times.
+        """Executes an `sql` statement and writes the result to the table with
+        `target_table_name` in `target` with :meth:`write`. `target` must be a different
+        :obj:`Operations` than `self`. Duplicate data is not dropped. The error bounds of the
+        target table are applied to the result, so data copied from a table with error bounds
+        can deviate more than either bound.
 
         :param sql: An SQL statement.
         :type sql: str
         :param target: :obj:`Operations` to write data from `self` to.
         :type target: Operations
-        :param target_table_name: Name of the normal table to write data to.
+        :param target_table_name: Name of the table to write data to.
         :type target_table_name: str
         :raises ValueError: If incorrect arguments are provided.
         """
-        sql_ptr = ffi.new("char[]", bytes(sql, "UTF-8"))
 
-        target = target.__operations_ptr
-        target_table_name = ffi.new("char[]", bytes(target_table_name, "UTF-8"))
+        sql_ptr = ffi.new("char[]", bytes(sql, "UTF-8"))
+        target_table_name_ptr = ffi.new("char[]", bytes(target_table_name, "UTF-8"))
 
         return_code = self.__library.modelardb_embedded_copy(
             self.__operations_ptr,
             self.__is_data_folder,
             sql_ptr,
-            target,
-            target_table_name,
+            target.__operations_ptr,
+            target.__is_data_folder,
+            target_table_name_ptr,
         )
         self.__check_return_code_and_raise_error(return_code)
 
