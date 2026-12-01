@@ -237,15 +237,13 @@ class TestOperations(unittest.TestCase):
     def test_data_folder_truncate(self):
         with TemporaryDirectory() as temp_dir:
             data_folder = Operations.open_local(temp_dir)
-            create_tables_in_data_folder(data_folder)
+            create_table_in_data_folder(data_folder)
+            data_folder.write(TABLE_NAME, table_stored_record_batch())
 
-            data_folder.write(TIME_SERIES_TABLE_NAME,
-                              unsorted_time_series_table_data_without_generated_column())
+            data_folder.truncate(TABLE_NAME)
 
-            data_folder.truncate(TIME_SERIES_TABLE_NAME)
-
-            self.assertTrue(TIME_SERIES_TABLE_NAME in data_folder.tables())
-            self.assertEqual(data_folder.read_time_series_table(TIME_SERIES_TABLE_NAME).num_rows, 0)
+            self.assertEqual(data_folder.tables(), [TABLE_NAME])
+            self.assertEqual(data_folder.read(f"SELECT * FROM {TABLE_NAME}").num_rows, 0)
 
     def test_data_folder_truncate_error(self):
         with TemporaryDirectory() as temp_dir:
