@@ -437,15 +437,12 @@ class Operations:
         )
         self.__check_return_code_and_raise_error(return_code)
 
-
-    def move(
-        self,
-        source_table_name: str,
-        target: Self,
-        target_table_name: str,
-    ):
-        """Moves all data from the table with `source_table_name` in `self`
-        to the table with `target_table_name` in `target`.
+    def move(self, source_table_name: str, target: Self, target_table_name: str):
+        """Moves all data from the table with `source_table_name` in `self` to the table with
+        `target_table_name` in `target`. `target` must be a different :obj:`Operations` than
+        `self`. Data written to the source table during the move is not removed. The error bounds
+        of the target table are applied to the data, so data moved from a table with error
+        bounds can deviate more than either bound.
 
         :param source_table_name: Name of the table to read data from.
         :type source_table_name: str
@@ -455,18 +452,16 @@ class Operations:
         :type target_table_name: str
         :raises ValueError: If incorrect arguments are provided.
         """
-        source = self.__operations_ptr
-        source_table_name = ffi.new("char[]", bytes(source_table_name, "UTF-8"))
-
-        target = target.__operations_ptr
-        target_table_name = ffi.new("char[]", bytes(target_table_name, "UTF-8"))
+        source_table_name_ptr = ffi.new("char[]", bytes(source_table_name, "UTF-8"))
+        target_table_name_ptr = ffi.new("char[]", bytes(target_table_name, "UTF-8"))
 
         return_code = self.__library.modelardb_embedded_move(
-            source,
+            self.__operations_ptr,
             self.__is_data_folder,
-            source_table_name,
-            target,
-            target_table_name,
+            source_table_name_ptr,
+            target.__operations_ptr,
+            target.__is_data_folder,
+            target_table_name_ptr,
         )
         self.__check_return_code_and_raise_error(return_code)
 
