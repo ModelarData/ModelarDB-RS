@@ -540,26 +540,26 @@ unsafe fn write(
 }
 
 /// Executes the SQL in `sql_ptr` in the [`DataFolder`] or [`Client`] in `maybe_operations_ptr` and
-/// writes the result to `decompressed_struct_array_ptr` and `decompressed_struct_array_schema_ptr`.
-/// Assumes `maybe_operations_ptr` points to a [`DataFolder`] or [`Client`]; `sql_ptr` points to a
-/// valid C string; `decompressed_struct_array_ptr` is a valid pointer to enough memory for an
-/// Apache Arrow C Data Interface Array; and `decompressed_struct_array_schema_ptr` is a valid
-/// pointer to enough memory for an Apache Arrow C Data Interface Schema.
+/// writes the result to `struct_array_ptr` and `struct_array_schema_ptr`. Assumes
+/// `maybe_operations_ptr` points to a [`DataFolder`] or [`Client`]; `sql_ptr` points to a valid C
+/// string; `struct_array_ptr` is a valid pointer to enough memory for an Apache Arrow C Data
+/// Interface Array; and `struct_array_schema_ptr` is a valid pointer to enough memory for an Apache
+/// Arrow C Data Interface Schema.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn modelardb_embedded_read(
     maybe_operations_ptr: *mut c_void,
     is_data_folder: bool,
     sql_ptr: *const c_char,
-    decompressed_struct_array_ptr: *mut FFI_ArrowArray,
-    decompressed_struct_array_schema_ptr: *mut FFI_ArrowSchema,
+    struct_array_ptr: *mut FFI_ArrowArray,
+    struct_array_schema_ptr: *mut FFI_ArrowSchema,
 ) -> c_int {
     let maybe_unit = unsafe {
         read(
             maybe_operations_ptr,
             is_data_folder,
             sql_ptr,
-            decompressed_struct_array_ptr,
-            decompressed_struct_array_schema_ptr,
+            struct_array_ptr,
+            struct_array_schema_ptr,
         )
     };
 
@@ -571,24 +571,17 @@ unsafe fn read(
     maybe_operations_ptr: *mut c_void,
     is_data_folder: bool,
     sql_ptr: *const c_char,
-    decompressed_struct_array_ptr: *mut FFI_ArrowArray,
-    decompressed_struct_array_schema_ptr: *mut FFI_ArrowSchema,
+    struct_array_ptr: *mut FFI_ArrowArray,
+    struct_array_schema_ptr: *mut FFI_ArrowSchema,
 ) -> Result<()> {
     let modelardb = unsafe { c_void_to_operations(maybe_operations_ptr, is_data_folder)? };
     let sql = unsafe { c_char_ptr_to_str(sql_ptr)? };
 
-    let decompressed_data_stream = TOKIO_RUNTIME.block_on(modelardb.read(sql))?;
-    let decompressed_data = TOKIO_RUNTIME.block_on(record_batch_stream_to_record_batch(
-        decompressed_data_stream,
-    ))?;
+    let record_batch_stream = TOKIO_RUNTIME.block_on(modelardb.read(sql))?;
+    let record_batch =
+        TOKIO_RUNTIME.block_on(record_batch_stream_to_record_batch(record_batch_stream))?;
 
-    unsafe {
-        record_batch_to_pointers(
-            decompressed_data,
-            decompressed_struct_array_ptr,
-            decompressed_struct_array_schema_ptr,
-        )
-    }
+    unsafe { record_batch_to_pointers(record_batch, struct_array_ptr, struct_array_schema_ptr) }
 }
 
 /// Executes the SQL in `sql_ptr` in the [`DataFolder`] or [`Client`] in `maybe_source_operations_ptr`
