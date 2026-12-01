@@ -271,15 +271,15 @@ impl Operations for Client {
         Ok(convert::try_schema_from_ipc_buffer(&schema_result.schema)?)
     }
 
-    /// Writes the data in `uncompressed_data` to the table with the table name in `table_name`.
-    /// View arrays in `uncompressed_data` are garbage collected before they are sent, so data that
-    /// is not referenced is not sent to the server. If the schema of `uncompressed_data` does not
-    /// match the schema of the table, or the data could not be written to the table,
-    /// [`ModelarDbEmbeddedError`] is returned.
-    async fn write(&mut self, table_name: &str, uncompressed_data: RecordBatch) -> Result<()> {
+    /// Writes the data in `data` to the table with the name in `table_name`. The node applies the
+    /// error bounds of the table to the data. View arrays in `data` are garbage collected before
+    /// they are sent, so data that is not referenced is not sent to the node. If the schema of
+    /// `data` does not match the schema of the table, or the data could not be written to the
+    /// table, [`ModelarDbEmbeddedError`] is returned.
+    async fn write(&mut self, table_name: &str, data: RecordBatch) -> Result<()> {
         // Include the table name in the flight descriptor.
         let flight_descriptor = FlightDescriptor::new_path(vec![table_name.to_owned()]);
-        let garbage_collected_data = functions::garbage_collect_view_arrays(uncompressed_data);
+        let garbage_collected_data = functions::garbage_collect_view_arrays(data);
 
         let flight_data_encoder = FlightDataEncoderBuilder::new()
             .with_flight_descriptor(Some(flight_descriptor))
