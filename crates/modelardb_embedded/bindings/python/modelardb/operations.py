@@ -423,7 +423,6 @@ class Operations:
         :type target_table_name: str
         :raises ValueError: If incorrect arguments are provided.
         """
-
         sql_ptr = ffi.new("char[]", bytes(sql, "UTF-8"))
         target_table_name_ptr = ffi.new("char[]", bytes(target_table_name, "UTF-8"))
 
