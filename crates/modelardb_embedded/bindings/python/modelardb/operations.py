@@ -360,26 +360,27 @@ class Operations:
 
         return Schema._import_from_c(schema_ptr_int)
 
-    def write(self, table_name: str, uncompressed_batch: RecordBatch):
-        """Writes the data in `uncompressed_batch` to the table with
-        `table_name`.
+    def write(self, table_name: str, batch: RecordBatch):
+        """Writes the data in `batch` to the table with `table_name`. The error bounds of the
+        table are applied to the data. `batch` must contain the table's columns from
+        :meth:`schema` without its generated columns.
 
         :param table_name: The name of the table to write to.
         :type table_name: str
-        :param uncompressed_batch: The data to write.
-        :type uncompressed_batch: RecordBatch
+        :param batch: The data to write.
+        :type batch: RecordBatch
         :raises ValueError: If incorrect arguments are provided.
         """
         table_name_ptr = ffi.new("char[]", bytes(table_name, "UTF-8"))
 
-        uncompressed_batch_ffi = FFIArray.from_array(uncompressed_batch)
+        batch_ffi = FFIArray.from_array(batch)
 
         return_code = self.__library.modelardb_embedded_write(
             self.__operations_ptr,
             self.__is_data_folder,
             table_name_ptr,
-            uncompressed_batch_ffi.array_ptr,
-            uncompressed_batch_ffi.schema_ptr,
+            batch_ffi.array_ptr,
+            batch_ffi.schema_ptr,
         )
         self.__check_return_code_and_raise_error(return_code)
 
