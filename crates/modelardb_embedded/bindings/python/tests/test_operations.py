@@ -158,45 +158,43 @@ class TestOperations(unittest.TestCase):
 
     def test_data_folder_copy(self):
         with TemporaryDirectory() as source_temp_dir, TemporaryDirectory() as target_temp_dir:
-                source_data_folder = Operations.open_local(source_temp_dir)
-                create_tables_in_data_folder(source_data_folder)
+            source_data_folder = Operations.open_local(source_temp_dir)
+            create_table_in_data_folder(source_data_folder)
+            source_data_folder.write(TABLE_NAME, table_stored_record_batch())
 
-                expected_result = normal_table_data()
-                source_data_folder.write(NORMAL_TABLE_NAME, expected_result)
+            target_data_folder = Operations.open_local(target_temp_dir)
+            create_table_in_data_folder(target_data_folder)
 
-                target_data_folder = Operations.open_local(target_temp_dir)
-                create_tables_in_data_folder(target_data_folder)
+            sql = f"SELECT timestamp, absolute_value, relative_value FROM {TABLE_NAME}"
+            source_data_folder.copy(sql, target_data_folder, TABLE_NAME)
 
-                sql = f"SELECT * FROM {NORMAL_TABLE_NAME}"
-                source_data_folder.copy(
-                    sql, target_data_folder, NORMAL_TABLE_NAME
-                )
-
-                # After copying the data it should also be in target_table.
-                self.assertEqual(source_data_folder.read(sql), expected_result)
-                self.assertEqual(target_data_folder.read(sql), expected_result)
+            # After copying the data it should be in both tables.
+            sql = f"SELECT * FROM {TABLE_NAME}"
+            self.assertEqual(source_data_folder.read(sql), table_query_record_batch())
+            self.assertEqual(target_data_folder.read(sql), table_query_record_batch())
 
     def test_data_folder_copy_error(self):
         with TemporaryDirectory() as source_temp_dir, TemporaryDirectory() as target_temp_dir:
-                source_data_folder = Operations.open_local(source_temp_dir)
-                target_data_folder = Operations.open_local(target_temp_dir)
-
-                with self.assertRaises(RuntimeError) as context:
-                    sql = f"SELECT * FROM {MISSING_TABLE_NAME}"
-                    source_data_folder.copy(
-                        sql, target_data_folder, MISSING_TABLE_NAME
-                    )
-
-                error_message = f"Invalid Argument Error: {MISSING_TABLE_NAME} is not a normal table."
-                self.assertEqual(error_message, str(context.exception))
-
-
-
-        with TemporaryDirectory() as temp_dir:
-            data_folder = Operations.open_local(temp_dir)
+            source_data_folder = Operations.open_local(source_temp_dir)
+            target_data_folder = Operations.open_local(target_temp_dir)
 
             with self.assertRaises(RuntimeError) as context:
+                sql = f"SELECT * FROM {MISSING_TABLE_NAME}"
+                source_data_folder.copy(sql, target_data_folder, MISSING_TABLE_NAME)
 
+            error_message = f"DataFusion Error: Error during planning: table 'datafusion.public.{MISSING_TABLE_NAME}' not found"
+            self.assertEqual(error_message, str(context.exception))
+
+    def test_data_folder_copy_to_same_data_folder_error(self):
+        with TemporaryDirectory() as temp_dir:
+            data_folder = Operations.open_local(temp_dir)
+            create_table_in_data_folder(data_folder)
+
+            with self.assertRaises(RuntimeError) as context:
+                sql = f"SELECT timestamp, absolute_value, relative_value FROM {TABLE_NAME}"
+                data_folder.copy(sql, data_folder, TABLE_NAME)
+
+            error_message = "Invalid Argument Error: The source and target cannot be the same data folder or client."
             self.assertEqual(error_message, str(context.exception))
 
         with TemporaryDirectory() as source_temp_dir, TemporaryDirectory() as target_temp_dir:
