@@ -304,29 +304,20 @@ class TestOperations(unittest.TestCase):
     def test_data_folder_optimize(self):
         with TemporaryDirectory() as temp_dir:
             data_folder = Operations.open_local(temp_dir)
-            create_tables_in_data_folder(data_folder)
+            create_table_in_data_folder(data_folder)
 
-            # Each write is a separate commit, so four writes produce multiple small files.
+            # Each write is a separate commit, so four writes produce four small files.
             for _ in range(4):
-                data_folder.write(
-                    TIME_SERIES_TABLE_NAME,
-                    unsorted_time_series_table_data_without_generated_column(),
-                )
+                data_folder.write(TABLE_NAME, table_stored_record_batch())
+            self.assertEqual(len(files_in_table_folder(temp_dir)), 5)
 
-            folder_path = os.path.join(
-                temp_dir, "tables", TIME_SERIES_TABLE_NAME, "field_column=2", "tag=tag_one"
-            )
-            file_count = len(os.listdir(folder_path))
-            self.assertEqual(file_count, 4)
-
-            data_folder.optimize(TIME_SERIES_TABLE_NAME)
+            data_folder.optimize(TABLE_NAME)
 
             # Vacuum to remove the stale files left by the merge.
-            data_folder.vacuum(TIME_SERIES_TABLE_NAME, retention_period_in_seconds=0)
+            data_folder.vacuum(TABLE_NAME, retention_period_in_seconds=0)
 
-            # The small files should be merged into a single active file.
-            file_count = len(os.listdir(folder_path))
-            self.assertEqual(file_count, 1)
+            # The small files should be merged into a single active file alongside the _delta_log folder.
+            self.assertEqual(len(files_in_table_folder(temp_dir)), 2)
 
     def test_data_folder_optimize_error(self):
         with TemporaryDirectory() as temp_dir:
