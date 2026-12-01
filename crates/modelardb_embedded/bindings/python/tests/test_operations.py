@@ -139,16 +139,12 @@ class TestOperations(unittest.TestCase):
     def test_data_folder_read(self):
         with TemporaryDirectory() as temp_dir:
             data_folder = Operations.open_local(temp_dir)
-            create_tables_in_data_folder(data_folder)
+            create_table_in_data_folder(data_folder)
 
-            data_folder.write(TIME_SERIES_TABLE_NAME,
-                              unsorted_time_series_table_data_without_generated_column())
+            data_folder.write(TABLE_NAME, table_stored_record_batch())
 
-            actual_result = data_folder.read(f"SELECT * FROM {TIME_SERIES_TABLE_NAME}")
-            self.assertEqual(
-                sort_by_tag_and_timestamp(actual_result),
-                sorted_time_series_table_data_with_generated_column(),
-            )
+            actual_result = data_folder.read(f"SELECT * FROM {TABLE_NAME}")
+            self.assertEqual(actual_result, table_query_record_batch())
 
     def test_data_folder_read_error(self):
         with TemporaryDirectory() as temp_dir:
@@ -157,10 +153,7 @@ class TestOperations(unittest.TestCase):
             with self.assertRaises(RuntimeError) as context:
                 data_folder.read(f"SELECT * FROM {MISSING_TABLE_NAME}")
 
-            error_message = (
-                f"DataFusion Error: Error during planning: table 'datafusion.public.{MISSING_TABLE_NAME}' "
-                f"not found"
-            )
+            error_message = f"DataFusion Error: Error during planning: table 'datafusion.public.{MISSING_TABLE_NAME}' not found"
             self.assertEqual(error_message, str(context.exception))
 
     def test_data_folder_copy(self):
