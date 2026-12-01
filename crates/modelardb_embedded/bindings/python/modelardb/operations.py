@@ -17,7 +17,6 @@ import platform
 import warnings
 import sysconfig
 import pathlib
-from datetime import datetime
 from enum import Enum
 from typing import Self
 
@@ -25,8 +24,7 @@ import pyarrow
 from pyarrow import MapArray, RecordBatch, Schema, StringArray
 
 from .cffi import ffi
-from .error_bound import AbsoluteErrorBound
-from .table import NormalTable, TimeSeriesTable
+from .error_bound import AbsoluteErrorBound, RelativeErrorBound
 from .ffi_array import FFIArray
 
 
@@ -253,47 +251,56 @@ class Operations:
 
         return ModelarDBType(modelardb_type_int_ffi[0])
 
-    def create(self, table_name: str, table_type: NormalTable | TimeSeriesTable):
-        """Creates a table with `table_name`, `schema`, and `error_bounds`.
+    def create(
+        self,
+        table_name: str,
+        schema: Schema,
+        error_bounds: None | dict[str, AbsoluteErrorBound | RelativeErrorBound] = None,
+        generated_columns: None | dict[str, str] = None,
+    ):
+        """Creates a table with `table_name`, the columns in `schema`, the error bounds in
+        `error_bounds`, and the generated column expressions in `generated_columns`. Columns
+        without an error bound or a generated column expression are stored losslessly. Strings
+        and binaries use view types, so :meth:`schema` returns :class:`pyarrow.string_view()`
+        for a column created as :class:`pyarrow.string()`.
 
         :param table_name: The name of the table to create.
         :type table_name: str
-        :param table_type: The type of the table to create.
-        :type table_name: NormalTable or TimeSeriesTable
+        :param schema: The schema of the table to create, including its generated columns.
+        :type schema: Schema
+        :param error_bounds: Absolute or relative error bounds for columns in `schema` with the
+         type :class:`pyarrow.float32()`.
+        :type error_bounds: dict[str, AbsoluteErrorBound | RelativeErrorBound], optional
+        :param generated_columns: SQL expressions that compute columns in `schema` from the
+         stored columns when the table is queried.
+        :type generated_columns: dict[str, str], optional
         :raises ValueError: If incorrect arguments are provided.
         """
         table_name_ptr = ffi.new("char[]", bytes(table_name, "UTF-8"))
 
         schema_ptr = ffi.new("struct ArrowSchema*")
         schema_ptr_int = int(ffi.cast("uintptr_t", schema_ptr))
-        table_type.schema._export_to_c(schema_ptr_int)
+        schema._export_to_c(schema_ptr_int)
 
-        if isinstance(table_type, NormalTable):
-            is_time_series_table = False
-            error_bounds = {}
-            generated_columns = {}
-        elif isinstance(table_type, TimeSeriesTable):
-            is_time_series_table = True
-
-            # AbsoluteErrorBound is encoded as positive values while
-            # RelativeErrorBound is encoded as negative values.
-            error_bounds = {
-                (column_name, error_bound.value)
-                if type(error_bound) is AbsoluteErrorBound
-                else (column_name, -error_bound.value)
-                for column_name, error_bound in table_type.error_bounds.items()
-            }
-            generated_columns = table_type.generated_columns
-        else:
-            raise ValueError("table_type must be a NormalTable or a TimeSeriesTable")
+        # AbsoluteErrorBound is encoded as positive values, while RelativeErrorBound is encoded as negative values.
+        error_bound_values = []
+        for column_name, error_bound in (error_bounds or {}).items():
+            if isinstance(error_bound, AbsoluteErrorBound):
+                error_bound_values.append((column_name, error_bound.value))
+            elif isinstance(error_bound, RelativeErrorBound):
+                error_bound_values.append((column_name, -error_bound.value))
+            else:
+                raise ValueError(
+                    "An error bound must be an AbsoluteErrorBound or a RelativeErrorBound."
+                )
 
         error_bounds_array: MapArray = pyarrow.array(
-            [error_bounds], pyarrow.map_(pyarrow.string(), pyarrow.float32())
+            [error_bound_values], pyarrow.map_(pyarrow.string(), pyarrow.float32())
         )
         error_bounds_ffi = FFIArray.from_array(error_bounds_array)
 
         generated_columns_array: MapArray = pyarrow.array(
-            [generated_columns], pyarrow.map_(pyarrow.string(), pyarrow.string())
+            [generated_columns or {}], pyarrow.map_(pyarrow.string(), pyarrow.string())
         )
         generated_columns_ffi = FFIArray.from_array(generated_columns_array)
 
@@ -301,7 +308,6 @@ class Operations:
             self.__operations_ptr,
             self.__is_data_folder,
             table_name_ptr,
-            is_time_series_table,
             schema_ptr,
             error_bounds_ffi.array_ptr,
             error_bounds_ffi.schema_ptr,
