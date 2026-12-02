@@ -3620,7 +3620,6 @@ dependencies = [
  "modelardb_embedded",
  "modelardb_storage",
  "modelardb_types",
- "sysinfo 0.39.6",
  "tokio",
 ]
 

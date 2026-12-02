@@ -17,32 +17,29 @@
 
 use std::io;
 use std::io::Write;
-use std::pin::Pin;
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
-use arrow::compute;
+use arrow::array::{ArrayRef, RecordBatch};
 use arrow::compute::kernels;
-use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use clap::{Parser, Subcommand};
 use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::listing::ListingOptions;
-use datafusion::execution::RecordBatchStream;
+use datafusion::error::Result as DataFusionResult;
 use datafusion::object_store::ObjectStoreExt;
 use datafusion::prelude::SessionContext;
 use delta_kernel::engine::arrow_conversion::TryIntoKernel;
 use deltalake::kernel::StructField;
 use deltalake::logstore::object_store::local::LocalFileSystem;
 use deltalake::operations::create::CreateBuilder;
-use deltalake::parquet::file::properties::WriterProperties;
 use deltalake::{ObjectStore, Path};
-use futures::stream::StreamExt;
+use futures::stream::{Stream, StreamExt};
 use modelardb_embedded::error::{ModelarDbEmbeddedError, Result};
 use modelardb_embedded::operations::Operations;
+use modelardb_embedded::operations::data_folder::DataFolderDataSink;
 use modelardb_storage::data_folder::DataFolder;
 use modelardb_storage::data_folder::delta_table_writer::DeltaTableWriter;
-use modelardb_types::types::{CloudCredentials, TimeSeriesTableMetadata};
-use sysinfo::System;
+use modelardb_types::types::CloudCredentials;
 
 /// Command line arguments for the ModelarDB bulk loader.
 #[derive(Parser)]
@@ -67,18 +64,16 @@ enum Command {
         /// Path or URL to the ModelarDB data folder to import data into.
         data_folder: String,
 
-        /// Name of the table to import data into.
+        /// Name of the existing table to import data into.
         table_name: String,
 
-        /// One or more SQL statements to execute before importing, e.g., CREATE TIME SERIES TABLE.
+        /// One or more SQL statements to execute with Apache DataFusion before importing. They
+        /// cannot create or drop tables in the data folder.
         #[arg(long, num_args = 1..)]
         pre_sql: Vec<String>,
 
-        /// Cast double columns to float. This may be lossy but simplifies loading time series tables.
-        #[arg(long)]
-        cast_double_to_float: bool,
-
-        /// One or more SQL statements to execute after a successful import.
+        /// One or more SQL statements to execute with Apache DataFusion after a successful import.
+        /// They cannot create or drop tables in the data folder.
         #[arg(long, num_args = 1..)]
         post_sql: Vec<String>,
 
@@ -97,7 +92,8 @@ enum Command {
         /// Name of the table to export data from.
         table_name: String,
 
-        /// One or more SQL statements to execute before exporting.
+        /// One or more SQL statements to execute with Apache DataFusion before exporting. They
+        /// cannot create or drop tables in the data folder.
         #[arg(long, num_args = 1..)]
         pre_sql: Vec<String>,
 
@@ -105,7 +101,8 @@ enum Command {
         #[arg(long, num_args = 1..)]
         partition_by: Vec<String>,
 
-        /// One or more SQL statements to execute after a successful export, e.g., DROP TABLE.
+        /// One or more SQL statements to execute with Apache DataFusion after a successful export.
+        /// They cannot create or drop tables in the data folder.
         #[arg(long, num_args = 1..)]
         post_sql: Vec<String>,
 
@@ -125,7 +122,6 @@ async fn main() -> Result<()> {
             data_folder,
             table_name,
             pre_sql,
-            cast_double_to_float,
             post_sql,
             credentials,
         } => {
@@ -135,7 +131,6 @@ async fn main() -> Result<()> {
                 &table_name,
                 &pre_sql,
                 &post_sql,
-                cast_double_to_float,
                 &credentials,
             )
             .await
