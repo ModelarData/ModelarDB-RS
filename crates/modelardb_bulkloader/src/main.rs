@@ -158,22 +158,21 @@ async fn main() -> Result<()> {
     }
 }
 
-/// Import data from `input_path` to the table with `table_name` in `output_path`. `pre_sql` is
-/// executed in the [`DataFolder`] at `output_path` before the importing starts, and `post_sql` is
-/// executed after it has finished successfully. `cast_double_to_float` specifies if
-/// [`DataType::Float64`] should be cast to [`DataType::Float32`] for time series tables to simplify
-/// importing data into time series tables. If data cannot be read, the table already exists with a
-/// different schema, or the data cannot be written, a [`ModelarDbEmbeddedError`] is returned.
+/// Import data from `input_path` to the table with `table_name` in `output_path` in a single commit
+/// after applying the error bounds of the table to it. `pre_sql` is executed in the [`DataFolder`]
+/// at `output_path` before the importing starts, and `post_sql` is executed after it has finished
+/// successfully. If the table does not exist, data cannot be read, the data does not match the
+/// schema of the table, or the data cannot be written, nothing is committed and a
+/// [`ModelarDbEmbeddedError`] is returned.
 async fn import(
     input_path: &str,
     output_path: &str,
     table_name: &str,
     pre_sql: &[String],
     post_sql: &[String],
-    cast_double_to_float: bool,
     credentials: &CloudCredentials,
 ) -> Result<()> {
-    // Create an ExecutionPlan that reads all Apache Parquet files in the input path.
+    // Create a stream that reads all Apache Parquet files in the input path.
     let input_stream = input_stream(input_path).await?;
 
     // Open DataFolder to write each of the Apache Parquet files to table_name to.
@@ -181,7 +180,7 @@ async fn import(
 
     // Ensure the operations that will be performed is as the user expects.
     println!(
-        "Import\n- Pre-SQL: {}\n- Read From: {input_path}\n- Write To: {table_name} In {output_path}\n- With Cast Double To Float: {cast_double_to_float}\n- Post-SQL: {}",
+        "Import\n- Pre-SQL: {}\n- Read From: {input_path}\n- Write To: {table_name} In {output_path}\n- Post-SQL: {}",
         pre_sql.join("; "),
         post_sql.join("; ")
     );
@@ -194,25 +193,23 @@ async fn import(
         data_folder.read(sql).await?;
     }
 
-    if let Some(time_series_table_metadata) = data_folder
-        .time_series_table_metadata_for_registered_time_series_table(table_name)
+    let table_metadata = data_folder
+        .table_metadata_for_registered_table(table_name)
         .await
-    {
-        import_time_series_table(
-            input_stream,
-            &time_series_table_metadata,
-            &mut data_folder,
-            cast_double_to_float,
-        )
-        .await?;
-    } else {
-        if cast_double_to_float {
-            return Err(ModelarDbEmbeddedError::InvalidArgument(
-                "Float can only be cast to doubles for time series tables.".to_owned(),
-            ));
-        }
-        import_normal_table(input_stream, table_name, &mut data_folder).await?;
-    }
+        .ok_or_else(|| {
+            ModelarDbEmbeddedError::InvalidArgument(format!(
+                "Table with name '{table_name}' does not exist."
+            ))
+        })?;
+
+    let delta_table_writer = data_folder.table_writer(table_name).await?;
+    write_stream_and_commit(delta_table_writer, input_stream, |record_batch| {
+        let record_batch = cast_record_batch(record_batch)?;
+        let record_batch = record_batch_with_schema(record_batch, &table_metadata.stored_schema)?;
+        modelardb_compression::apply_error_bounds(&table_metadata, record_batch)
+            .map_err(|error| error.into())
+    })
+    .await?;
 
     for sql in post_sql {
         data_folder.read(sql).await?;
