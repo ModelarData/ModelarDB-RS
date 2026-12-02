@@ -17,6 +17,7 @@
 
 use std::io;
 use std::io::Write;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, RecordBatch};
@@ -26,6 +27,7 @@ use clap::{Parser, Subcommand};
 use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::listing::ListingOptions;
 use datafusion::error::Result as DataFusionResult;
+use datafusion::execution::RecordBatchStream;
 use datafusion::object_store::ObjectStoreExt;
 use datafusion::prelude::SessionContext;
 use delta_kernel::engine::arrow_conversion::TryIntoKernel;
@@ -172,7 +174,7 @@ async fn import(
     post_sql: &[String],
     credentials: &CloudCredentials,
 ) -> Result<()> {
-    // Create a stream that reads all Apache Parquet files in the input path.
+    // Create an ExecutionPlan that reads all Apache Parquet files in the input path.
     let input_stream = input_stream(input_path).await?;
 
     // Open DataFolder to write each of the Apache Parquet files to table_name to.
@@ -217,7 +219,6 @@ async fn import(
 
     Ok(())
 }
-
 
 /// Returns a [`RecordBatchStream`] that produces the data in `input_path` as
 /// [`RecordBatches`](RecordBatch). If [`ObjectStore`] cannot be created, the tables partitioning
