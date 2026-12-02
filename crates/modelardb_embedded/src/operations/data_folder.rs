@@ -672,6 +672,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_write_data_with_columns_in_wrong_order() {
+        let (_temp_dir, mut data_folder) = create_data_folder_with_table().await;
+
+        // The swapped columns have the type but different names.
+        let stored_record_batch = stored_record_batch();
+        let swapped_record_batch = stored_record_batch.project(&[0, 2, 1]).unwrap();
+        let result = data_folder.write(TABLE_NAME, swapped_record_batch).await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!(
+                "Invalid Argument Error: The data does not match the schema of the table \
+                 '{TABLE_NAME}'."
+            )
+        );
+    }
+
+    #[tokio::test]
     async fn test_write_to_missing_table() {
         let temp_dir = tempfile::tempdir().unwrap();
         let mut data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
