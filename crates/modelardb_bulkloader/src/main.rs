@@ -323,29 +323,37 @@ fn cast_record_batch(record_batch: RecordBatch) -> Result<RecordBatch> {
     RecordBatch::try_new(cast_schema, cast_columns).map_err(|error| error.into())
 }
 
-/// Import the `current_batch` into the time series table with `time_series_table_metadata` using
-/// `delta_table_writer`. Then clear `current_batch` and zero `current_batch_size`. If a
-/// [`RecordBatch`] in `current_batch` has a different schema, the compression fails, or the write
-/// fails, a [`ModelarDbEmbeddedError`] is returned.
-async fn import_and_clear_time_series_table_batch(
-    delta_table_writer: &mut DeltaTableWriter,
-    time_series_table_metadata: &TimeSeriesTableMetadata,
-    current_batch: &mut Vec<RecordBatch>,
-    current_batch_size: &mut usize,
-) -> Result<()> {
-    if *current_batch_size != 0 {
-        let schema = current_batch[0].schema();
-        let uncompressed_data = compute::concat_batches(&schema, &*current_batch)?;
-        let compressed_data = modelardb_compression::try_compress_multivariate_time_series(
-            time_series_table_metadata,
-            &uncompressed_data,
-        )?;
-        delta_table_writer.write_all(&compressed_data).await?;
-        current_batch.clear();
-        *current_batch_size = 0;
+/// Return a [`RecordBatch`] with `schema` and the columns in `record_batch` with the same names.
+/// The columns are matched by name since their order and nullability in the Apache Parquet files
+/// can differ from the table, e.g., partition columns are read last and are not nullable. If
+/// `record_batch` does not contain exactly the columns in `schema` with the same types,
+/// [`ModelarDbEmbeddedError`] is returned.
+fn record_batch_with_schema(record_batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+    if record_batch.num_columns() != schema.fields().len() {
+        return Err(ModelarDbEmbeddedError::InvalidArgument(format!(
+            "The data has {} columns but the table stores {} columns.",
+            record_batch.num_columns(),
+            schema.fields().len()
+        )));
     }
 
-    Ok(())
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            record_batch
+                .column_by_name(field.name())
+                .cloned()
+                .ok_or_else(|| {
+                    ModelarDbEmbeddedError::InvalidArgument(format!(
+                        "The data does not contain the column '{}'.",
+                        field.name()
+                    ))
+                })
+        })
+        .collect::<Result<Vec<ArrayRef>>>()?;
+
+    RecordBatch::try_new(schema.clone(), columns).map_err(|error| error.into())
 }
 
 /// Export data from the table with `table_name` in `input_path` to `output_path` with the data
