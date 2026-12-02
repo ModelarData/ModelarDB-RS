@@ -451,23 +451,26 @@ async fn write_stream_and_commit(
     Ok(())
 }
 
-/// Returns a [`DataFolder`] for `data_folder_path` using `credentials` to authenticate with cloud
-/// storage providers. If the required credentials for S3 or Azure are not provided or the
-/// [`DataFolder`] cannot access `data_folder_path`, a [`ModelarDbEmbeddedError`] is returned.
+/// Returns a [`DataFolder`] for `data_folder_path` with its tables registered, using `credentials`
+/// to authenticate with cloud storage providers. If the required credentials for S3 or Azure are
+/// not provided, the [`DataFolder`] cannot access `data_folder_path`, or the tables cannot be
+/// registered, a [`ModelarDbEmbeddedError`] is returned.
 async fn create_data_folder(
     data_folder_path: &str,
     credentials: &CloudCredentials,
 ) -> Result<DataFolder> {
-    match data_folder_path.split_once("://") {
+    let data_folder = match data_folder_path.split_once("://") {
         Some(("s3", _)) | Some(("azureblobstorage", _)) => {
-            DataFolder::open_remote_url(data_folder_path, credentials)
-                .await
-                .map_err(|error| error.into())
+            DataFolder::open_remote_url(data_folder_path, credentials).await?
         }
-        _ => DataFolder::open_local_url(data_folder_path)
-            .await
-            .map_err(|error| error.into()),
-    }
+        _ => DataFolder::open_local_url(data_folder_path).await?,
+    };
+
+    data_folder
+        .register_tables(Arc::new(DataFolderDataSink::new()))
+        .await?;
+
+    Ok(data_folder)
 }
 
 /// Asks the user for permission to start and return [`true`] if the user agrees and [`false`] if
