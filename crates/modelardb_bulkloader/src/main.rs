@@ -423,15 +423,30 @@ async fn export(
 
     Ok(())
 }
+
+/// Write each [`RecordBatch`] in `record_batch_stream` with `delta_table_writer` after converting
+/// it with `convert` and then commit them. If a [`RecordBatch`] cannot be read, converted, or
+/// written, the writes are rolled back and a [`ModelarDbEmbeddedError`] is returned.
+async fn write_stream_and_commit(
+    mut delta_table_writer: DeltaTableWriter,
+    mut record_batch_stream: impl Stream<Item = DataFusionResult<RecordBatch>> + Unpin,
+    convert: impl Fn(RecordBatch) -> Result<RecordBatch>,
+) -> Result<()> {
+    while let Some(maybe_record_batch) = record_batch_stream.next().await {
+        let maybe_written: Result<()> = async {
+            let record_batch = convert(maybe_record_batch?)?;
+            delta_table_writer.write(&record_batch).await?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(error) = maybe_written {
             delta_table_writer.rollback().await?;
-            return Err(ModelarDbEmbeddedError::ModelarDbStorage(write_error));
+            return Err(error);
         }
     }
-    delta_table_writer.commit().await?;
 
-    for sql in post_sql {
-        data_folder.read(sql).await?;
-    }
+    delta_table_writer.commit().await?;
 
     Ok(())
 }
