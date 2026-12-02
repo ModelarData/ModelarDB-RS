@@ -616,6 +616,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_write_data_with_non_nullable_columns() {
+        let (_temp_dir, mut data_folder) = create_data_folder_with_table().await;
+
+        let stored_record_batch = stored_record_batch();
+        let non_nullable_fields: Vec<Field> = stored_record_batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| Field::clone(field).with_nullable(false))
+            .collect();
+        let non_nullable_record_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(non_nullable_fields)),
+            stored_record_batch.columns().to_vec(),
+        )
+        .unwrap();
+
+        data_folder
+            .write(TABLE_NAME, non_nullable_record_batch)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            read_stored_columns(&mut data_folder, TABLE_NAME).await,
+            apply_error_bounds(stored_record_batch)
+        );
+    }
+
+    #[tokio::test]
     async fn test_write_empty_data() {
         let (_temp_dir, mut data_folder) = create_data_folder_with_table().await;
 
