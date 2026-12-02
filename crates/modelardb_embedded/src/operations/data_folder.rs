@@ -186,6 +186,13 @@ impl Operations for DataFolder {
             )));
         }
 
+        // Delta Lake requires the same nullability as the table, so the data is given the stored
+        // schema since a non-nullable column can be written to a nullable column.
+        let data = RecordBatch::try_new(
+            table_metadata.stored_schema.clone(),
+            data.columns().to_vec(),
+        )?;
+
         let data = modelardb_compression::apply_error_bounds(&table_metadata, data)?;
         self.write_record_batches(table_name, &[data], HashSet::new())
             .await?;
@@ -328,8 +335,8 @@ async fn registered_table_metadata(
 }
 
 /// Compare `source_schema` and `target_schema` and return [`true`] if they have the same number of
-/// columns, their columns have the same types, and their columns nullability is less or equally
-/// restrictive in `source_schema`. Otherwise [`false`] is returned.
+/// columns, their columns have the same names and types, and their columns nullability is less or
+/// equally restrictive in `source_schema`. Otherwise [`false`] is returned.
 fn schemas_are_compatible(source_schema: &Schema, target_schema: &Schema) -> bool {
     let source_fields = source_schema.fields();
     let target_fields = target_schema.fields();
@@ -342,7 +349,9 @@ fn schemas_are_compatible(source_schema: &Schema, target_schema: &Schema) -> boo
         let source_field = &source_fields[index];
         let target_field = &target_fields[index];
 
-        if source_field.data_type() != target_field.data_type() {
+        if source_field.name() != target_field.name()
+            || source_field.data_type() != target_field.data_type()
+        {
             return false;
         }
 
