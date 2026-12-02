@@ -412,14 +412,17 @@ async fn export(
 
     // Export data to the table in batches.
     let sql = format!("SELECT * FROM {table_name}");
-    let mut record_batch_stream = data_folder.read(&sql).await?;
+    let record_batch_stream = data_folder.read(&sql).await?;
 
-    let mut delta_table_writer =
-        DeltaTableWriter::try_new(delta_table, partition_by, WriterProperties::default()).await?;
+    let delta_table_writer = DeltaTableWriter::try_new(delta_table).await?;
+    write_stream_and_commit(delta_table_writer, record_batch_stream, Ok).await?;
 
-    while let Some(record_batch) = record_batch_stream.next().await {
-        let record_batch = record_batch?;
-        if let Err(write_error) = delta_table_writer.write(&record_batch).await {
+    for sql in post_sql {
+        data_folder.read(sql).await?;
+    }
+
+    Ok(())
+}
             delta_table_writer.rollback().await?;
             return Err(ModelarDbEmbeddedError::ModelarDbStorage(write_error));
         }
