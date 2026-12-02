@@ -263,7 +263,7 @@ async fn table_partitioning_cols(
                         .split_once("=")
                         .expect("part_str should contain an equal sign.");
 
-                    table_partition_cols.push((column_name.to_owned(), DataType::Utf8));
+                    table_partition_cols.push((column_name.to_owned(), DataType::Utf8View));
                 }
             }
             return Ok(table_partition_cols);
@@ -286,10 +286,8 @@ async fn has_apache_parquet_signature(object_store: &dyn ObjectStore, path: &Pat
 }
 
 /// Cast the schema of `record_batch` to be compatible with [`deltalake`] if it can be done
-/// losslessly and `cast_double_to_float` is [`false`], otherwise [`ModelarDbEmbeddedError`] is
-/// returned. Although if `cast_double_to_float` is [`true`], all arrays of type [`DataType::Float64`]
-/// are also cast to [`DataType::Float32`] to simplify loading time series tables.
-fn cast_record_batch(record_batch: RecordBatch, cast_double_to_float: bool) -> Result<RecordBatch> {
+/// losslessly, otherwise [`ModelarDbEmbeddedError`] is returned.
+fn cast_record_batch(record_batch: RecordBatch) -> Result<RecordBatch> {
     let schema = record_batch.schema();
     let columns = record_batch.columns();
 
@@ -305,19 +303,13 @@ fn cast_record_batch(record_batch: RecordBatch, cast_double_to_float: bool) -> R
             | DataType::Timestamp(TimeUnit::Millisecond, time_zone) => {
                 let data_type = DataType::Timestamp(TimeUnit::Microsecond, time_zone.clone());
                 let column = kernels::cast(column, &data_type)?;
-                let field = Field::new(field.name(), data_type, false);
+                let field = Field::new(field.name(), data_type, field.is_nullable());
                 (Arc::new(field), column)
             }
             DataType::Float16 => {
                 let data_type = DataType::Float32;
                 let column = kernels::cast(column, &data_type)?;
-                let field = Field::new(field.name(), data_type, false);
-                (Arc::new(field), column)
-            }
-            DataType::Float64 if cast_double_to_float => {
-                let data_type = DataType::Float32;
-                let column = kernels::cast(column, &data_type)?;
-                let field = Field::new(field.name(), data_type, false);
+                let field = Field::new(field.name(), data_type, field.is_nullable());
                 (Arc::new(field), column)
             }
             _ => (field.clone(), column.clone()),
