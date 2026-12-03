@@ -656,6 +656,33 @@ impl DataFolder {
 
         Ok((delta_table.version(), file_sizes))
     }
+
+    /// Return the rows in the Delta Lake table with `table_name` and the paths of the files that
+    /// contain them. Both are read from the same version of the table, so the files can be passed
+    /// to [`Self::remove_files()`] to remove exactly the rows that were read. If the table does not
+    /// exist or could not be read, a [`ModelarDbStorageError`] is returned.
+    pub async fn read_record_batches_and_file_paths(
+        &self,
+        table_name: &str,
+    ) -> Result<(Vec<RecordBatch>, Vec<String>)> {
+        let delta_table = self.delta_table(table_name).await?;
+
+        let file_paths: Vec<String> = delta_table
+            .snapshot()?
+            .log_data()
+            .iter()
+            .map(|file| file.path().to_string())
+            .collect();
+
+        // An empty table is not scanned since there are no rows to read.
+        if file_paths.is_empty() {
+            return Ok((vec![], file_paths));
+        }
+
+        let (_delta_table, stream) = delta_table.scan_table().await?;
+        let record_batches = stream.try_collect().await?;
+
+        Ok((record_batches, file_paths))
     }
 
     /// Remove the files with `file_paths` from the Delta Lake table with `table_name` in a single
