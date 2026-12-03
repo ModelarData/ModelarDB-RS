@@ -128,3 +128,31 @@ impl TableBuffer {
     pub(super) fn maybe_last_append(&self) -> Option<Instant> {
         self.maybe_last_append
     }
+
+    /// Reserve `memory_size` bytes for data that will be appended to the buffer. If the memory
+    /// could not be reserved, return [`ModelarDbServerError`](crate::error::ModelarDbServerError).
+    pub(super) fn try_reserve_memory(&mut self, memory_size: usize) -> Result<()> {
+        self.memory_reservation
+            .try_grow(memory_size)
+            .map_err(|error| error.into())
+    }
+
+    /// Free `memory_size` bytes that were reserved with [`Self::try_reserve_memory()`] for a batch
+    /// that is not appended to the buffer after all, e.g., because it could not be written to the
+    /// write-ahead log. The memory reserved for appended batches is freed by [`Self::clear()`].
+    pub(super) fn free_reserved_memory(&mut self, memory_size: usize) {
+        self.memory_reservation.shrink(memory_size);
+    }
+    /// Remove all data from the buffer, free the memory reserved for it, and return the ids the
+    /// write-ahead log gave the removed batches.
+    pub(super) fn clear(&mut self) -> HashSet<u64> {
+        self.record_batches.clear();
+        self.pending_record_batches.clear();
+        self.pending_row_count = 0;
+        self.pending_memory_size = 0;
+        self.memory_reservation.free();
+        self.maybe_last_append = None;
+
+        mem::take(&mut self.batch_ids)
+    }
+}
