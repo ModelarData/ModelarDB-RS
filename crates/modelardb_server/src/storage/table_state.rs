@@ -99,3 +99,32 @@ pub(super) struct TableBuffer {
     /// The time data was last appended to the buffer, or [`None`] if the buffer is empty.
     maybe_last_append: Option<Instant>,
 }
+
+impl TableBuffer {
+    /// Create a new empty [`TableBuffer`] that reserves memory through `memory_reservation`.
+    fn new(memory_reservation: MemoryReservation) -> Self {
+        Self {
+            record_batches: vec![],
+            pending_record_batches: vec![],
+            pending_row_count: 0,
+            pending_memory_size: 0,
+            batch_ids: HashSet::new(),
+            memory_reservation,
+            maybe_last_append: None,
+        }
+    }
+
+    /// Return `true` if the buffer does not contain any data, otherwise `false`.
+    pub(super) fn is_empty(&self) -> bool {
+        self.maybe_last_append.is_none()
+    }
+
+    /// Return the number of bytes reserved for the data in the buffer.
+    pub(super) fn memory_size(&self) -> usize {
+        self.memory_reservation.size()
+    }
+
+    /// Return the time data was last appended to the buffer, or [`None`] if the buffer is empty.
+    pub(super) fn maybe_last_append(&self) -> Option<Instant> {
+        self.maybe_last_append
+    }
