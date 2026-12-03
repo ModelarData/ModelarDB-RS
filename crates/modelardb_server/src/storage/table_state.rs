@@ -52,3 +52,29 @@ pub(super) struct TableState {
     /// while holding either of them.
     dropped: AtomicBool,
 }
+
+impl TableState {
+    /// Create a new [`TableState`] for the table with `table_metadata` with an empty buffer that
+    /// reserves memory through `memory_reservation`.
+    pub(super) fn new(
+        table_metadata: Arc<TableMetadata>,
+        memory_reservation: MemoryReservation,
+    ) -> Self {
+        Self {
+            table_metadata,
+            buffer: RwLock::new(TableBuffer::new(memory_reservation)),
+            maintenance: Mutex::new(None),
+            dropped: AtomicBool::new(false),
+        }
+    }
+
+    /// Return `true` if the table has been dropped, otherwise `false`.
+    pub(super) fn is_dropped(&self) -> bool {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Mark the table as dropped. Must only be called while holding both locks.
+    pub(super) fn mark_as_dropped(&self) {
+        self.dropped.store(true, Ordering::Relaxed);
+    }
+}
