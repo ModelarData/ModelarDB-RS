@@ -1442,6 +1442,20 @@ mod tests {
         assert_eq!(read_row_count, ROW_COUNT * 2);
         assert_eq!(read_file_paths, file_paths(&data_folder).await);
     }
+
+    #[tokio::test]
+    async fn test_read_record_batches_and_file_paths_from_empty_table() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
+
+        let (record_batches, file_paths) = data_folder
+            .read_record_batches_and_file_paths(TABLE_NAME)
+            .await
+            .unwrap();
+
+        assert!(record_batches.is_empty());
+        assert!(file_paths.is_empty());
+    }
+
     #[tokio::test]
     async fn test_remove_files() {
         let (_temp_dir, data_folder) = create_data_folder_with_table().await;
