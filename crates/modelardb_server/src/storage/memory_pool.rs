@@ -54,3 +54,65 @@ impl ResizableMemoryPool {
         self.pool_size.store(pool_size, Ordering::Relaxed);
     }
 }
+
+impl MemoryPool for ResizableMemoryPool {
+    /// Return the name of the [`MemoryPool`].
+    fn name(&self) -> &str {
+        "resizable"
+    }
+
+    /// Reserve `additional` bytes for `_reservation` even if it exceeds the size of the pool.
+    fn grow(&self, _reservation: &MemoryReservation, additional: usize) {
+        self.reserved.fetch_add(additional, Ordering::Relaxed);
+    }
+
+    /// Free `shrink` bytes reserved by `_reservation`.
+    fn shrink(&self, _reservation: &MemoryReservation, shrink: usize) {
+        self.reserved.fetch_sub(shrink, Ordering::Relaxed);
+    }
+
+    /// Reserve `additional` bytes for `reservation` if it does not exceed the size of the pool,
+    /// otherwise return [`DataFusionError::ResourcesExhausted`].
+    fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DataFusionResult<()> {
+        let pool_size = self.pool_size();
+
+        self.reserved
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
+                let new_reserved = reserved + additional;
+                (new_reserved <= pool_size).then_some(new_reserved)
+            })
+            .map_err(|reserved| {
+                DataFusionError::ResourcesExhausted(format!(
+                    "Failed to reserve {additional} bytes for {} as only {} bytes are available.",
+                    reservation.consumer().name(),
+                    pool_size.saturating_sub(reserved)
+                ))
+            })?;
+
+        Ok(())
+    }
+
+    /// Return the number of bytes that are currently reserved.
+    fn reserved(&self) -> usize {
+        self.reserved.load(Ordering::Relaxed)
+    }
+
+    /// Return the number of bytes that can be reserved.
+    fn memory_limit(&self) -> MemoryLimit {
+        MemoryLimit::Finite(self.pool_size())
+    }
+}
+
+impl Display for ResizableMemoryPool {
+    /// Write a string-based representation of the [`MemoryPool`] to `f`. Returns `Err` if
+    /// `std::write` cannot format the string and write it to `f`.
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        write!(
+            f,
+            "{}(reserved: {}, pool_size: {})",
+            self.name(),
+            self.reserved(),
+            self.pool_size()
+        )
+    }
+}
