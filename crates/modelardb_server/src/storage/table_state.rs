@@ -32,7 +32,8 @@ use tokio::sync::{Mutex, RwLock};
 use crate::error::Result;
 
 /// The number of rows that small batches of ingested data are concatenated into, so many small
-/// inserts do not each keep their own arrays in memory.
+/// inserts do not each keep their own arrays in memory. It is the default batch size of Apache
+/// DataFusion, `datafusion.execution.batch_size`.
 const PENDING_ROW_COUNT_THRESHOLD: usize = 8192;
 
 /// The state of a table in the [`StorageEngine`](super::StorageEngine). The locks must be taken in
@@ -77,4 +78,24 @@ impl TableState {
     pub(super) fn mark_as_dropped(&self) {
         self.dropped.store(true, Ordering::Relaxed);
     }
+}
+
+/// Buffer of data ingested into a table with the error bounds of the table applied. The memory used
+/// by the buffer is reserved from the memory pool of the [`StorageEngine`](super::StorageEngine).
+pub(super) struct TableBuffer {
+    /// Batches of ingested data with at least [`PENDING_ROW_COUNT_THRESHOLD`] rows each.
+    record_batches: Vec<RecordBatch>,
+    /// Batches of ingested data with fewer than [`PENDING_ROW_COUNT_THRESHOLD`] rows in total. They
+    /// are concatenated into one batch once they contain [`PENDING_ROW_COUNT_THRESHOLD`] rows.
+    pending_record_batches: Vec<RecordBatch>,
+    /// The number of rows in `pending_record_batches`.
+    pending_row_count: usize,
+    /// The number of bytes reserved for `pending_record_batches`.
+    pending_memory_size: usize,
+    /// The ids the write-ahead log gave the batches in the buffer.
+    batch_ids: HashSet<u64>,
+    /// Memory reserved for the batches in the buffer.
+    memory_reservation: MemoryReservation,
+    /// The time data was last appended to the buffer, or [`None`] if the buffer is empty.
+    maybe_last_append: Option<Instant>,
 }
