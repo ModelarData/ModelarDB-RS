@@ -58,7 +58,9 @@ impl DataSink for TableDataSink {
         None
     }
 
-    /// Return the [`DataSink's`](DataSink) schema.
+    /// Return the [`DataSink's`](DataSink) schema. It is the query schema of the table, since
+    /// Apache DataFusion passes all columns to [`DataSink::write_all()`], including the generated
+    /// columns, and checks the data against this schema before it is written.
     fn schema(&self) -> &Arc<Schema> {
         &self.table_metadata.query_schema
     }
