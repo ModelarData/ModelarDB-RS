@@ -637,19 +637,25 @@ impl DataFolder {
         Ok(())
     }
 
-    /// Return the size in bytes of each Apache Parquet file that makes up the Delta Lake table with
-    /// `table_name`. The sizes are read from the Delta log, so the files themselves are not
-    /// accessed. If the table does not exist or its log could not be read, a
-    /// [`ModelarDbStorageError`] is returned.
-    pub async fn table_file_sizes(&self, table_name: &str) -> Result<Vec<u64>> {
+    /// Return the version of the Delta Lake table with `table_name` and the size in bytes of each
+    /// Apache Parquet file that makes up the table in that version. The sizes are read from the
+    /// Delta log, so the files themselves are not accessed. If the table does not exist or its log
+    /// could not be read, a [`ModelarDbStorageError`] is returned.
+    pub async fn table_version_and_file_sizes(
+        &self,
+        table_name: &str,
+    ) -> Result<(Option<u64>, Vec<u64>)> {
         let delta_table = self.delta_table(table_name).await?;
 
-        Ok(delta_table
+        let file_sizes = delta_table
             .snapshot()?
             .log_data()
             .iter()
             .map(|file| file.size() as u64)
-            .collect())
+            .collect();
+
+        Ok((delta_table.version(), file_sizes))
+    }
     }
 
     /// Remove the files with `file_paths` from the Delta Lake table with `table_name` in a single
