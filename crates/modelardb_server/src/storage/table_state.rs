@@ -364,6 +364,33 @@ mod tests {
         );
         assert!(buffer.pending_record_batches.is_empty());
     }
+
+    #[tokio::test]
+    async fn test_clear() {
+        let (memory_pool, table_state) = create_table_state();
+        let mut buffer = table_state.buffer.write().await;
+
+        append_record_batch(&mut buffer, table::table_record_batch(1), Some(0));
+        append_record_batch(
+            &mut buffer,
+            table::table_record_batch(PENDING_ROW_COUNT_THRESHOLD),
+            Some(1),
+        );
+
+        let batch_ids = buffer.clear();
+
+        assert_eq!(batch_ids, HashSet::from([0, 1]));
+        assert!(buffer.is_empty());
+        assert!(buffer.record_batches().is_empty());
+        assert!(buffer.pending_record_batches.is_empty());
+        assert_eq!(buffer.pending_row_count, 0);
+        assert_eq!(buffer.pending_memory_size, 0);
+        assert_eq!(buffer.maybe_last_append(), None);
+        assert!(buffer.batch_ids().is_empty());
+        assert_eq!(buffer.memory_size(), 0);
+        assert_eq!(memory_pool.reserved(), 0);
+    }
+
     /// Reserve memory for `record_batch` and append it to `buffer` with `maybe_batch_id`.
     fn append_record_batch(
         buffer: &mut TableBuffer,
