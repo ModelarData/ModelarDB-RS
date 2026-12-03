@@ -224,3 +224,40 @@ impl TableBuffer {
         mem::take(&mut self.batch_ids)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
+    use modelardb_test::table;
+
+    use crate::storage::memory_pool::ResizableMemoryPool;
+
+    const POOL_SIZE: usize = 1024 * 1024 * 1024;
+
+    /// Reserve memory for `record_batch` and append it to `buffer` with `maybe_batch_id`.
+    fn append_record_batch(
+        buffer: &mut TableBuffer,
+        record_batch: RecordBatch,
+        maybe_batch_id: Option<u64>,
+    ) {
+        let memory_size = get_record_batch_memory_size(&record_batch);
+        buffer.try_reserve_memory(memory_size).unwrap();
+        buffer
+            .append(record_batch, memory_size, maybe_batch_id)
+            .unwrap();
+    }
+
+    /// Create a [`ResizableMemoryPool`] and a [`TableState`] for the table created by
+    /// [`table::TABLE_SQL`] whose buffer reserves memory from the pool.
+    fn create_table_state() -> (Arc<ResizableMemoryPool>, TableState) {
+        let memory_pool = Arc::new(ResizableMemoryPool::new(POOL_SIZE));
+        let dyn_memory_pool: Arc<dyn MemoryPool> = memory_pool.clone();
+        let memory_reservation = MemoryConsumer::new(table::TABLE_NAME).register(&dyn_memory_pool);
+
+        let table_state = TableState::new(Arc::new(table::table_metadata()), memory_reservation);
+
+        (memory_pool, table_state)
+    }
+}
