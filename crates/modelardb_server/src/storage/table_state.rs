@@ -246,6 +246,18 @@ mod tests {
 
         assert!(table_state.is_dropped());
     }
+
+    // Tests for TableBuffer.
+    #[tokio::test]
+    async fn test_new_buffer_is_empty() {
+        let (memory_pool, table_state) = create_table_state();
+        let buffer = table_state.buffer.read().await;
+
+        assert!(buffer.is_empty());
+        assert!(buffer.maybe_last_append().is_none());
+        assert_eq!(buffer.memory_size(), 0);
+        assert_eq!(memory_pool.reserved(), 0);
+    }
     /// Reserve memory for `record_batch` and append it to `buffer` with `maybe_batch_id`.
     fn append_record_batch(
         buffer: &mut TableBuffer,
