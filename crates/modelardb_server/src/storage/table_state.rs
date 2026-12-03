@@ -143,6 +143,57 @@ impl TableBuffer {
     pub(super) fn free_reserved_memory(&mut self, memory_size: usize) {
         self.memory_reservation.shrink(memory_size);
     }
+
+    /// Append `record_batch` to the buffer. `memory_size` bytes must have been reserved for it with
+    /// [`Self::try_reserve_memory()`]. `maybe_batch_id` is the id the write-ahead log gave the
+    /// batch if it was logged. If the pending batches could not be concatenated, return
+    /// [`ModelarDbServerError`](crate::error::ModelarDbServerError).
+    pub(super) fn append(
+        &mut self,
+        record_batch: RecordBatch,
+        memory_size: usize,
+        maybe_batch_id: Option<u64>,
+    ) -> Result<()> {
+        if let Some(batch_id) = maybe_batch_id {
+            self.batch_ids.insert(batch_id);
+        }
+
+        self.maybe_last_append = Some(Instant::now());
+
+        if record_batch.num_rows() >= PENDING_ROW_COUNT_THRESHOLD {
+            self.record_batches.push(record_batch);
+            return Ok(());
+        }
+
+        self.pending_row_count += record_batch.num_rows();
+        self.pending_memory_size += memory_size;
+        self.pending_record_batches.push(record_batch);
+
+        if self.pending_row_count >= PENDING_ROW_COUNT_THRESHOLD {
+            self.concatenate_pending_record_batches()?;
+        }
+
+        Ok(())
+    }
+
+    /// Concatenate the pending batches into one batch and update the reserved memory to match the
+    /// size of the concatenated batch. If the batches could not be concatenated, return
+    /// [`ModelarDbServerError`](crate::error::ModelarDbServerError).
+    fn concatenate_pending_record_batches(&mut self) -> Result<()> {
+        let schema = self.pending_record_batches[0].schema();
+        let record_batch = compute::concat_batches(&schema, &self.pending_record_batches)?;
+
+        let memory_size = get_record_batch_memory_size(&record_batch);
+        let new_memory_size = self.memory_size() - self.pending_memory_size + memory_size;
+        self.memory_reservation.resize(new_memory_size);
+
+        self.record_batches.push(record_batch);
+        self.pending_record_batches.clear();
+        self.pending_row_count = 0;
+        self.pending_memory_size = 0;
+
+        Ok(())
+    }
     /// Remove all data from the buffer, free the memory reserved for it, and return the ids the
     /// write-ahead log gave the removed batches.
     pub(super) fn clear(&mut self) -> HashSet<u64> {
