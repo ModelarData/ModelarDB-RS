@@ -347,6 +347,23 @@ mod tests {
         );
         assert_eq!(memory_pool.reserved(), buffer.memory_size());
     }
+
+    #[tokio::test]
+    async fn test_record_batches_include_pending_record_batches() {
+        let (_memory_pool, table_state) = create_table_state();
+        let mut buffer = table_state.buffer.write().await;
+
+        let large_record_batch = table::table_record_batch(PENDING_ROW_COUNT_THRESHOLD);
+        let small_record_batch = table::table_record_batch(1);
+        append_record_batch(&mut buffer, large_record_batch.clone(), None);
+        append_record_batch(&mut buffer, small_record_batch.clone(), None);
+
+        assert_eq!(
+            buffer.record_batches(),
+            &[large_record_batch, small_record_batch]
+        );
+        assert!(buffer.pending_record_batches.is_empty());
+    }
     /// Reserve memory for `record_batch` and append it to `buffer` with `maybe_batch_id`.
     fn append_record_batch(
         buffer: &mut TableBuffer,
