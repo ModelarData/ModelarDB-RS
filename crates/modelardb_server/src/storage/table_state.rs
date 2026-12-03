@@ -194,6 +194,23 @@ impl TableBuffer {
 
         Ok(())
     }
+
+    /// Return all the batches in the buffer, including the pending batches.
+    pub(super) fn record_batches(&mut self) -> &[RecordBatch] {
+        // The pending batches are moved without being concatenated since the buffer is about to be
+        // flushed, and their memory is still reserved by the buffer.
+        self.record_batches.append(&mut self.pending_record_batches);
+        self.pending_row_count = 0;
+        self.pending_memory_size = 0;
+
+        &self.record_batches
+    }
+
+    /// Return the ids the write-ahead log gave the batches in the buffer.
+    pub(super) fn batch_ids(&self) -> &HashSet<u64> {
+        &self.batch_ids
+    }
+
     /// Remove all data from the buffer, free the memory reserved for it, and return the ids the
     /// write-ahead log gave the removed batches.
     pub(super) fn clear(&mut self) -> HashSet<u64> {
