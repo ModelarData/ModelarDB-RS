@@ -1,0 +1,54 @@
+/* Copyright 2026 The ModelarDB Contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+//! Implementation of the state the [`StorageEngine`](super::StorageEngine) keeps for each table,
+//! including the buffer of ingested data that has not yet been flushed to the local data folder.
+
+use std::collections::HashSet;
+use std::mem;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use datafusion::arrow::compute;
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::utils::memory::get_record_batch_memory_size;
+use datafusion::execution::memory_pool::MemoryReservation;
+use modelardb_types::types::TableMetadata;
+use tokio::sync::{Mutex, RwLock};
+
+use crate::error::Result;
+
+/// The number of rows that small batches of ingested data are concatenated into, so many small
+/// inserts do not each keep their own arrays in memory.
+const PENDING_ROW_COUNT_THRESHOLD: usize = 8192;
+
+/// The state of a table in the [`StorageEngine`](super::StorageEngine). The locks must be taken in
+/// the order `maintenance` and then `buffer`, and the locks of two tables must never be held at
+/// the same time.
+pub(super) struct TableState {
+    /// Metadata of the table.
+    pub(super) table_metadata: Arc<TableMetadata>,
+    /// Data ingested into the table that has not yet been flushed to the local data folder.
+    pub(super) buffer: RwLock<TableBuffer>,
+    /// Lock taken by operations that remove files from the table in the local data folder, i.e.,
+    /// compaction, transfer, OPTIMIZE, TRUNCATE, and DROP, as they conflict with each other. It
+    /// holds the version of the table and the optimize target file size the periodic maintenance
+    /// last checked the table for compaction with, so the check is skipped until either changes.
+    pub(super) maintenance: Mutex<Option<(Option<u64>, u64)>>,
+    /// Whether the table has been dropped. It is set while both locks are held, so it can be read
+    /// while holding either of them.
+    dropped: AtomicBool,
+}
