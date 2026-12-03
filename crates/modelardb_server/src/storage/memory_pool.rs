@@ -33,3 +33,24 @@ pub(super) struct ResizableMemoryPool {
     /// The number of bytes that are currently reserved.
     reserved: AtomicUsize,
 }
+
+impl ResizableMemoryPool {
+    /// Create a new [`ResizableMemoryPool`] that can reserve up to `pool_size` bytes.
+    pub(super) fn new(pool_size: usize) -> Self {
+        Self {
+            pool_size: AtomicUsize::new(pool_size),
+            reserved: AtomicUsize::new(0),
+        }
+    }
+
+    /// Return the number of bytes that can be reserved.
+    pub(super) fn pool_size(&self) -> usize {
+        self.pool_size.load(Ordering::Relaxed)
+    }
+
+    /// Set the number of bytes that can be reserved to `pool_size`. Memory that is already reserved
+    /// is not affected.
+    pub(super) fn set_pool_size(&self, pool_size: usize) {
+        self.pool_size.store(pool_size, Ordering::Relaxed);
+    }
+}
