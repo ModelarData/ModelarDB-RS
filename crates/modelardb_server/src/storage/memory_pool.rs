@@ -116,3 +116,84 @@ impl Display for ResizableMemoryPool {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::sync::Arc;
+
+    use datafusion::execution::memory_pool::MemoryConsumer;
+
+    const POOL_SIZE: usize = 1024;
+
+    // Tests for ResizableMemoryPool.
+    #[test]
+    fn test_try_grow_within_pool_size() {
+        let (memory_pool, reservation) = create_memory_pool_and_reservation();
+
+        reservation.try_grow(POOL_SIZE).unwrap();
+
+        assert_eq!(memory_pool.reserved(), POOL_SIZE);
+    }
+
+    #[test]
+    fn test_try_grow_beyond_pool_size() {
+        let (memory_pool, reservation) = create_memory_pool_and_reservation();
+
+        reservation.try_grow(POOL_SIZE).unwrap();
+        let result = reservation.try_grow(1);
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Resources exhausted: Failed to reserve 1 bytes for test as only 0 bytes are available."
+        );
+        assert_eq!(memory_pool.reserved(), POOL_SIZE);
+    }
+
+    #[test]
+    fn test_free_reservation_on_drop() {
+        let (memory_pool, reservation) = create_memory_pool_and_reservation();
+
+        reservation.try_grow(POOL_SIZE).unwrap();
+        drop(reservation);
+
+        assert_eq!(memory_pool.reserved(), 0);
+    }
+
+    #[test]
+    fn test_increase_pool_size() {
+        let (memory_pool, reservation) = create_memory_pool_and_reservation();
+
+        reservation.try_grow(POOL_SIZE).unwrap();
+        memory_pool.set_pool_size(POOL_SIZE * 2);
+        reservation.try_grow(POOL_SIZE).unwrap();
+
+        assert_eq!(memory_pool.reserved(), POOL_SIZE * 2);
+    }
+
+    #[test]
+    fn test_decrease_pool_size_below_reserved() {
+        let (memory_pool, reservation) = create_memory_pool_and_reservation();
+
+        reservation.try_grow(POOL_SIZE).unwrap();
+        memory_pool.set_pool_size(POOL_SIZE / 2);
+
+        // The reserved memory is kept, but no more memory can be reserved until enough is freed.
+        assert!(reservation.try_grow(1).is_err());
+        reservation.shrink(POOL_SIZE / 2);
+        assert!(reservation.try_grow(1).is_err());
+        reservation.shrink(1);
+        assert!(reservation.try_grow(1).is_ok());
+    }
+
+    /// Create a [`ResizableMemoryPool`] with a size of [`POOL_SIZE`] and a [`MemoryReservation`]
+    /// registered with it.
+    fn create_memory_pool_and_reservation() -> (Arc<ResizableMemoryPool>, MemoryReservation) {
+        let memory_pool = Arc::new(ResizableMemoryPool::new(POOL_SIZE));
+        let dyn_memory_pool: Arc<dyn MemoryPool> = memory_pool.clone();
+        let reservation = MemoryConsumer::new("test").register(&dyn_memory_pool);
+
+        (memory_pool, reservation)
+    }
+}
