@@ -1410,14 +1410,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_table_file_sizes() {
+    async fn test_table_version_and_file_sizes() {
         let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
         write_record_batch(&data_folder).await;
-        write_record_batch(&data_folder).await;
+        let delta_table = write_record_batch(&data_folder).await;
 
-        let file_sizes = data_folder.table_file_sizes(TABLE_NAME).await.unwrap();
+        let (version, file_sizes) = data_folder
+            .table_version_and_file_sizes(TABLE_NAME)
+            .await
+            .unwrap();
 
+        assert_eq!(version, delta_table.version());
         assert_eq!(file_sizes.len(), 2);
         assert!(file_sizes.iter().all(|file_size| *file_size > 0));
     }
