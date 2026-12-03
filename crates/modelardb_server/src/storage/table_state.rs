@@ -258,6 +258,31 @@ mod tests {
         assert_eq!(buffer.memory_size(), 0);
         assert_eq!(memory_pool.reserved(), 0);
     }
+
+    #[tokio::test]
+    async fn test_try_reserve_more_memory_than_available() {
+        let (_memory_pool, table_state) = create_table_state();
+        let mut buffer = table_state.buffer.write().await;
+
+        assert!(buffer.try_reserve_memory(POOL_SIZE + 1).is_err());
+        assert_eq!(buffer.memory_size(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_free_reserved_memory() {
+        let (memory_pool, table_state) = create_table_state();
+        let mut buffer = table_state.buffer.write().await;
+
+        buffer.try_reserve_memory(1024).unwrap();
+
+        assert_eq!(buffer.memory_size(), 1024);
+        assert_eq!(memory_pool.reserved(), 1024);
+
+        buffer.free_reserved_memory(1024);
+
+        assert_eq!(buffer.memory_size(), 0);
+        assert_eq!(memory_pool.reserved(), 0);
+    }
     /// Reserve memory for `record_batch` and append it to `buffer` with `maybe_batch_id`.
     fn append_record_batch(
         buffer: &mut TableBuffer,
