@@ -1427,6 +1427,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_read_record_batches_and_file_paths() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
+
+        write_record_batch(&data_folder).await;
+        write_record_batch(&data_folder).await;
+
+        let (record_batches, read_file_paths) = data_folder
+            .read_record_batches_and_file_paths(TABLE_NAME)
+            .await
+            .unwrap();
+
+        let read_row_count: usize = record_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(read_row_count, ROW_COUNT * 2);
+        assert_eq!(read_file_paths, file_paths(&data_folder).await);
+    }
+    #[tokio::test]
     async fn test_remove_files() {
         let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
