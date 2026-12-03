@@ -33,7 +33,6 @@ use datafusion::error::DataFusionError;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType};
-use futures::TryStreamExt;
 use modelardb_storage::data_folder::DataFolder;
 use modelardb_types::types::{ErrorBound, TableMetadata};
 
@@ -227,23 +226,17 @@ impl Operations for DataFolder {
         // Check that the source table exists and give a consistent error message if it does not.
         registered_table_metadata(self, source_table_name).await?;
 
-        // The files to remove are read from the same snapshot as the data, so files added after the
-        // snapshot are not removed. The Delta Lake table only contains the stored columns.
-        let delta_table = self.delta_table(source_table_name).await?;
-        let file_paths: Vec<String> = delta_table
-            .snapshot()?
-            .log_data()
-            .iter()
-            .map(|file| file.path().to_string())
-            .collect();
+        // The files to remove are read from the same version as the data, so files added after it
+        // are not removed. The Delta Lake table only contains the stored columns.
+        let (record_batches, file_paths) = self
+            .read_record_batches_and_file_paths(source_table_name)
+            .await?;
 
         // An empty table is neither written nor changed since there is nothing to move.
         if file_paths.is_empty() {
             return Ok(());
         }
 
-        let (_table, stream) = delta_table.scan_table().await?;
-        let record_batches: Vec<RecordBatch> = stream.try_collect().await?;
         let record_batch = compute::concat_batches(&record_batches[0].schema(), &record_batches)?;
 
         target.write(target_table_name, record_batch).await?;
