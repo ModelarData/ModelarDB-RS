@@ -319,6 +319,34 @@ mod tests {
         assert!(buffer.batch_ids().is_empty());
         assert_eq!(memory_pool.reserved(), buffer.memory_size());
     }
+
+    #[tokio::test]
+    async fn test_concatenate_small_record_batches() {
+        let (memory_pool, table_state) = create_table_state();
+        let mut buffer = table_state.buffer.write().await;
+
+        let record_batch = table::table_record_batch(PENDING_ROW_COUNT_THRESHOLD / 4);
+        for batch_id in 0..4 {
+            append_record_batch(&mut buffer, record_batch.clone(), Some(batch_id));
+        }
+
+        // The four small batches should be concatenated into one batch.
+        assert_eq!(buffer.record_batches.len(), 1);
+        assert_eq!(
+            buffer.record_batches[0].num_rows(),
+            PENDING_ROW_COUNT_THRESHOLD
+        );
+        assert!(buffer.pending_record_batches.is_empty());
+        assert_eq!(buffer.pending_row_count, 0);
+        assert_eq!(buffer.batch_ids(), &HashSet::from([0, 1, 2, 3]));
+
+        // The reserved memory should match the concatenated batch.
+        assert_eq!(
+            buffer.memory_size(),
+            get_record_batch_memory_size(&buffer.record_batches[0])
+        );
+        assert_eq!(memory_pool.reserved(), buffer.memory_size());
+    }
     /// Reserve memory for `record_batch` and append it to `buffer` with `maybe_batch_id`.
     fn append_record_batch(
         buffer: &mut TableBuffer,
