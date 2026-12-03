@@ -236,6 +236,16 @@ mod tests {
 
     const POOL_SIZE: usize = 1024 * 1024 * 1024;
 
+    // Tests for TableState.
+    #[test]
+    fn test_mark_as_dropped() {
+        let (_memory_pool, table_state) = create_table_state();
+        assert!(!table_state.is_dropped());
+
+        table_state.mark_as_dropped();
+
+        assert!(table_state.is_dropped());
+    }
     /// Reserve memory for `record_batch` and append it to `buffer` with `maybe_batch_id`.
     fn append_record_batch(
         buffer: &mut TableBuffer,
