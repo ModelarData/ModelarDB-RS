@@ -52,17 +52,15 @@ pub(crate) struct ServerArgs {
     #[arg(long, default_value_t = 9999, env = "MODELARDBD_PORT")]
     port: u16,
 
-    /// Amount of memory as an absolute memory amount or percentage of system memory to reserve for storing ingested time series.
+    /// Amount of memory as an absolute memory amount or percentage of system memory to reserve for
+    /// storing ingested data.
     #[arg(long, env = "MODELARDBD_INGESTED_RESERVED_MEMORY")]
     ingested_reserved_memory: Option<String>,
 
-    /// Amount of memory as an absolute memory amount or percentage of system memory for storing uncompressed data buffers.
-    #[arg(long, env = "MODELARDBD_UNCOMPRESSED_RESERVED_MEMORY")]
-    uncompressed_reserved_memory: Option<String>,
-
-    /// Amount of memory as an absolute memory amount or percentage of system memory for storing compressed data buffers.
-    #[arg(long, env = "MODELARDBD_COMPRESSED_RESERVED_MEMORY")]
-    compressed_reserved_memory: Option<String>,
+    /// Amount of data a table's buffer of ingested data can hold before it is written to the local
+    /// data folder.
+    #[arg(long, env = "MODELARDBD_BUFFER_SIZE_THRESHOLD")]
+    buffer_size_threshold: Option<String>,
 
     /// Size of data required before transferring a batch of data to the remote object store.
     /// If not set, data is only transferred on an explicit flush.
