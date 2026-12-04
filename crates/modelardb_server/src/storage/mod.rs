@@ -86,8 +86,6 @@ impl StorageEngine {
         let configuration_manager = configuration_manager.read().await;
         let memory_pool = Arc::new(MemoryPool::new(
             configuration_manager.ingested_reserved_memory_in_bytes(),
-            configuration_manager.uncompressed_reserved_memory_in_bytes(),
-            configuration_manager.compressed_reserved_memory_in_bytes(),
         ));
 
         // Create threads and shared channels.
@@ -243,42 +241,9 @@ impl StorageEngine {
         self.memory_pool.adjust_ingested_memory(value_change)
     }
 
-    /// Change the amount of memory for uncompressed data in bytes according to `value_change`.
-    /// Returns [`ModelarDbServerError`] if the memory cannot be updated because a buffer cannot be
-    /// spilled.
-    pub(super) async fn adjust_uncompressed_remaining_memory_in_bytes(
-        &self,
-        value_change: i64,
-    ) -> Result<()> {
-        self.uncompressed_data_manager
-            .adjust_uncompressed_remaining_memory_in_bytes(value_change)
-            .await
-    }
-
-    /// Change the amount of memory for compressed data in bytes according to `value_change`. If the
-    /// value is changed successfully return [`Ok`], otherwise return [`ModelarDbServerError`].
-    pub(super) async fn adjust_compressed_remaining_memory_in_bytes(
-        &self,
-        value_change: i64,
-    ) -> Result<()> {
-        self.compressed_data_manager
-            .adjust_compressed_remaining_memory_in_bytes(value_change)
-            .await
-    }
-
     /// Return the amount of memory available for ingested data in bytes.
     pub(super) fn remaining_ingested_memory_in_bytes(&self) -> i64 {
         self.memory_pool.remaining_ingested_memory_in_bytes()
-    }
-
-    /// Return the amount of memory available for uncompressed data in bytes.
-    pub(super) fn remaining_uncompressed_memory_in_bytes(&self) -> i64 {
-        self.memory_pool.remaining_uncompressed_memory_in_bytes()
-    }
-
-    /// Return the amount of memory available for compressed data in bytes.
-    pub(super) fn remaining_compressed_memory_in_bytes(&self) -> i64 {
-        self.memory_pool.remaining_compressed_memory_in_bytes()
     }
 
     /// Mark the table with `table_name` as dropped in the data transfer component. This will prevent
