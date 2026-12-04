@@ -179,8 +179,6 @@ pub struct ConfigurationManager {
     /// Whether the write-ahead log is enabled. If enabled, data is logged before ingestion and the
     /// log is replayed on crash recovery.
     wal_enabled: bool,
-    /// The mode of the write-ahead log used to determine whether data is logged before ingestion.
-    wal_mode: WalMode,
 }
 
 impl ConfigurationManager {
@@ -254,14 +252,6 @@ impl ConfigurationManager {
         let compression_threads = 1;
         let writer_threads = 1;
         let wal_enabled = configuration_file.wal_enabled;
-        let wal_mode = if wal_enabled {
-            let write_ahead_log =
-                WriteAheadLog::try_new(&local_data_folder, segment_size_threshold_in_bytes).await?;
-
-            WalMode::Enabled(Arc::new(RwLock::new(write_ahead_log)))
-        } else {
-            WalMode::Disabled
-        };
 
         // Validate the values are correct before creating the ConfigurationManager.
         // TODO: Add support for running multiple threads per component. The individual
@@ -304,15 +294,10 @@ impl ConfigurationManager {
             compression_threads,
             writer_threads,
             wal_enabled,
-            wal_mode,
         })
     }
     pub(crate) fn cluster_mode(&self) -> &ClusterMode {
         &self.cluster_mode
-    }
-
-    pub(crate) fn wal_mode(&self) -> &WalMode {
-        &self.wal_mode
     }
 
     pub(crate) fn ingested_reserved_memory_in_bytes(&self) -> u64 {
@@ -456,19 +441,6 @@ impl ConfigurationManager {
         &mut self,
         new_segment_size_threshold_in_bytes: u64,
     ) -> Result<()> {
-        let write_ahead_log = match self.wal_mode() {
-            WalMode::Enabled(write_ahead_log) => write_ahead_log.clone(),
-            WalMode::Disabled => {
-                return Err(ModelarDbServerError::InvalidState(
-                    "Cannot set segment size threshold when WAL is disabled.".to_owned(),
-                ));
-            }
-        };
-
-        write_ahead_log
-            .write()
-            .await
-            .set_segment_size_threshold_in_bytes(new_segment_size_threshold_in_bytes);
 
         self.segment_size_threshold_in_bytes = new_segment_size_threshold_in_bytes;
 
