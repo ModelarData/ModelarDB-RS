@@ -145,12 +145,14 @@ impl DataStorageCompactor {
 mod tests {
     use super::*;
 
-    use modelardb_test::table::{self, TIME_SERIES_TABLE_NAME};
-    use tempfile::{self, TempDir};
+    use std::collections::HashSet;
+
+    use modelardb_test::table::{self, TABLE_NAME};
+    use tempfile::TempDir;
 
     const OPTIMIZE_TARGET_FILE_SIZE_IN_BYTES: u64 = 1024 * 1024;
     const VACUUM_RETENTION_PERIOD_IN_SECONDS: u64 = 0;
-    const BATCH_COUNT: u8 = 3;
+    const BATCH_COUNT: usize = 3;
 
     // Tests for try_new().
     #[tokio::test]
@@ -264,57 +266,40 @@ mod tests {
         );
     }
 
-    /// Create a [`DataFolder`] in a local [`TempDir`] containing a single time series table.
-    async fn create_local_data_folder_with_table() -> (TempDir, Arc<DataFolder>) {
+    /// Create a [`DataStorageCompactor`] for a [`DataFolder`] in a local [`TempDir`] containing the
+    /// table created by [`table::TABLE_SQL`] with [`BATCH_COUNT`] small files.
+    async fn create_data_storage_compactor_with_files() -> (TempDir, DataStorageCompactor) {
         let temp_dir = tempfile::tempdir().unwrap();
-        let temp_dir_url = temp_dir.path().to_str().unwrap();
-        let local_data_folder = Arc::new(DataFolder::open_local_url(temp_dir_url).await.unwrap());
+        let local_data_folder = Arc::new(DataFolder::open_local(temp_dir.path()).await.unwrap());
 
-        let time_series_table_metadata = table::time_series_table_metadata();
         local_data_folder
-            .create_time_series_table(&time_series_table_metadata)
+            .create_table(&table::table_metadata())
             .await
             .unwrap();
 
-        (temp_dir, local_data_folder)
-    }
-
-    /// Write `batch_count` batches of compressed segments to the time series table in
-    /// `local_data_folder`, each as a separate file.
-    async fn write_batches_to_table(local_data_folder: &DataFolder, batch_count: u8) {
-        for _ in 0..batch_count {
+        for _ in 0..BATCH_COUNT {
             local_data_folder
-                .write_record_batches(
-                    TIME_SERIES_TABLE_NAME,
-                    vec![table::compressed_segments_record_batch()],
-                )
+                .write_record_batches(TABLE_NAME, &[table::table_record_batch(10)], HashSet::new())
                 .await
                 .unwrap();
         }
-    }
 
-    /// Return the number of physical Apache Parquet files in the partition for the first field
-    /// column and the time series in the time series table in `local_data_folder`.
-    fn table_file_count(local_data_folder: &DataFolder) -> u8 {
-        let partition_path = format!(
-            "{}/tables/{}/field_column=0/tag=tag",
-            local_data_folder.location(),
-            TIME_SERIES_TABLE_NAME
-        );
-
-        std::fs::read_dir(partition_path).unwrap().count() as u8
-    }
-
-    /// Create a [`DataStorageCompactor`] that compacts the tables in `local_data_folder`.
-    async fn create_data_storage_compactor(
-        local_data_folder: Arc<DataFolder>,
-    ) -> DataStorageCompactor {
-        DataStorageCompactor::try_new(
+        let compactor = DataStorageCompactor::new(
             local_data_folder,
             OPTIMIZE_TARGET_FILE_SIZE_IN_BYTES,
             VACUUM_RETENTION_PERIOD_IN_SECONDS,
-        )
-        .await
-        .unwrap()
+        );
+
+        (temp_dir, compactor)
+    }
+
+    /// Return the size of each file in the table in `local_data_folder`.
+    async fn file_sizes(local_data_folder: &DataFolder) -> Vec<u64> {
+        let (_version, file_sizes) = local_data_folder
+            .table_version_and_file_sizes(TABLE_NAME)
+            .await
+            .unwrap();
+
+        file_sizes
     }
 }
