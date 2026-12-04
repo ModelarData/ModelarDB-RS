@@ -146,82 +146,62 @@ mod tests {
 
     const ROW_COUNT: usize = 10;
 
-    // Tests for data transfer component.
+    // Tests for transfer_table_if_needed().
     #[tokio::test]
-    async fn test_include_existing_files_on_start_up() {
-        let (_temp_dir, local_data_folder) = create_local_data_folder_with_tables().await;
+    async fn test_transfer_table_when_files_reach_transfer_batch_size() {
+        let (_temp_dirs, data_transfer) = create_data_transfer_with_files(2).await;
 
-        let (normal_table_files_size, time_series_table_files_size) =
-            write_batches_to_tables(&local_data_folder, 1).await;
-        let (_target_dir, data_transfer) = create_data_transfer_component(local_data_folder).await;
+        let file_sizes = file_sizes(&data_transfer.local_data_folder).await;
+        data_transfer.set_transfer_batch_size_in_bytes(Some(file_sizes.iter().sum()));
 
+        data_transfer
+            .transfer_table_if_needed(TABLE_NAME, &file_sizes)
+            .await
+            .unwrap();
+
+        assert_eq!(row_count(&data_transfer.local_data_folder).await, 0);
         assert_eq!(
-            *data_transfer
-                .table_size_in_bytes
-                .get(NORMAL_TABLE_NAME)
-                .unwrap(),
-            normal_table_files_size
-        );
-
-        assert_eq!(
-            *data_transfer
-                .table_size_in_bytes
-                .get(TIME_SERIES_TABLE_NAME)
-                .unwrap(),
-            time_series_table_files_size
+            row_count(&data_transfer.remote_data_folder).await,
+            ROW_COUNT * 2
         );
     }
 
     #[tokio::test]
-    async fn test_add_batch_to_new_table() {
-        let (_temp_dir, local_data_folder) = create_local_data_folder_with_tables().await;
+    async fn test_do_not_transfer_table_when_files_are_below_transfer_batch_size() {
+        let (_temp_dirs, data_transfer) = create_data_transfer_with_files(2).await;
 
-        let (_target_dir, data_transfer) =
-            create_data_transfer_component(local_data_folder.clone()).await;
-        let (_normal_table_files_size, time_series_table_files_size) =
-            write_batches_to_tables(&local_data_folder, 1).await;
+        let file_sizes = file_sizes(&data_transfer.local_data_folder).await;
+        data_transfer.set_transfer_batch_size_in_bytes(Some(file_sizes.iter().sum::<u64>() + 1));
 
-        assert!(
-            data_transfer
-                .increase_table_size(TIME_SERIES_TABLE_NAME, time_series_table_files_size)
-                .await
-                .is_ok()
-        );
+        data_transfer
+            .transfer_table_if_needed(TABLE_NAME, &file_sizes)
+            .await
+            .unwrap();
 
         assert_eq!(
-            *data_transfer
-                .table_size_in_bytes
-                .get(TIME_SERIES_TABLE_NAME)
-                .unwrap(),
-            EXPECTED_TIME_SERIES_TABLE_FILE_SIZE
+            row_count(&data_transfer.local_data_folder).await,
+            ROW_COUNT * 2
         );
+        assert_eq!(row_count(&data_transfer.remote_data_folder).await, 0);
     }
 
     #[tokio::test]
-    async fn test_add_batch_to_existing_table() {
-        let (_temp_dir, local_data_folder) = create_local_data_folder_with_tables().await;
+    async fn test_do_not_transfer_table_without_transfer_batch_size() {
+        let (_temp_dirs, data_transfer) = create_data_transfer_with_files(2).await;
 
-        let (_target_dir, data_transfer) =
-            create_data_transfer_component(local_data_folder.clone()).await;
-        let (_normal_table_files_size, time_series_table_files_size) =
-            write_batches_to_tables(&local_data_folder, 1).await;
+        data_transfer.set_transfer_batch_size_in_bytes(None);
 
+        let file_sizes = file_sizes(&data_transfer.local_data_folder).await;
         data_transfer
-            .increase_table_size(TIME_SERIES_TABLE_NAME, time_series_table_files_size)
-            .await
-            .unwrap();
-        data_transfer
-            .increase_table_size(TIME_SERIES_TABLE_NAME, time_series_table_files_size)
+            .transfer_table_if_needed(TABLE_NAME, &file_sizes)
             .await
             .unwrap();
 
         assert_eq!(
-            *data_transfer
-                .table_size_in_bytes
-                .get(TIME_SERIES_TABLE_NAME)
-                .unwrap(),
-            EXPECTED_TIME_SERIES_TABLE_FILE_SIZE * 2
+            row_count(&data_transfer.local_data_folder).await,
+            ROW_COUNT * 2
         );
+        assert_eq!(row_count(&data_transfer.remote_data_folder).await, 0);
     }
 
     // Tests for transfer_table().
