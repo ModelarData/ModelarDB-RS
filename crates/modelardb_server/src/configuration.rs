@@ -45,7 +45,7 @@ const CONFIGURATION_FILE_NAME: &str = "modelardbd.toml";
 /// [`CONFIGURATION_FILE_NAME`]. It should only be updated through a [`ConfigurationManager`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct ConfigurationFile {
-    /// Amount of memory to reserve for storing ingested time series.
+    /// Amount of memory to reserve for storing ingested data.
     ingested_reserved_memory: String,
     /// The amount of data that is required before transferring a batch of data to the remote object
     /// store. If [`None`], data is only transferred on an explicit flush.
@@ -118,7 +118,7 @@ impl ConfigurationFile {
 impl Default for ConfigurationFile {
     fn default() -> Self {
         Self {
-            ingested_reserved_memory: "10%".to_owned(),
+            ingested_reserved_memory: "50%".to_owned(),
             transfer_batch_size: Some("64 MIB".to_owned()),
             segment_size_threshold: "64 MIB".to_owned(),
             optimize_target_file_size: "64 MIB".to_owned(),
@@ -137,7 +137,7 @@ pub struct ConfigurationManager {
     /// The mode of the cluster used to determine the behaviour when starting the server,
     /// creating tables, updating the remote object store, and querying.
     cluster_mode: ClusterMode,
-    /// Amount of memory in bytes to reserve for storing ingested time series.
+    /// Amount of memory in bytes to reserve for storing ingested data.
     ingested_reserved_memory_in_bytes: u64,
     /// The number of bytes that are required before transferring a batch of data to the remote
     /// object store. If [`None`], data is only transferred on an explicit flush.
@@ -247,6 +247,7 @@ impl ConfigurationManager {
             wal_enabled,
         })
     }
+
     pub(crate) fn cluster_mode(&self) -> &ClusterMode {
         &self.cluster_mode
     }
@@ -255,24 +256,15 @@ impl ConfigurationManager {
         self.ingested_reserved_memory_in_bytes
     }
 
-    /// Set the new value and update the amount of memory for ingested data in the storage
-    /// engine. If the new configuration could not be saved to the configuration file, return
+    /// Set the new value and update the amount of memory for ingested data in `storage_engine`. If
+    /// the new configuration could not be saved to the configuration file, return
     /// [`ModelarDbServerError`].
     pub(crate) async fn set_ingested_reserved_memory_in_bytes(
         &mut self,
         new_ingested_reserved_memory_in_bytes: u64,
-        storage_engine: Arc<RwLock<StorageEngine>>,
+        storage_engine: &StorageEngine,
     ) -> Result<()> {
-        // Since the storage engine only keeps track of the remaining reserved memory, calculate
-        // how much the value should change.
-        let value_change = new_ingested_reserved_memory_in_bytes as i64
-            - self.ingested_reserved_memory_in_bytes as i64;
-
-        storage_engine
-            .write()
-            .await
-            .adjust_ingested_remaining_memory_in_bytes(value_change)
-            .await;
+        storage_engine.set_ingested_reserved_memory_in_bytes(new_ingested_reserved_memory_in_bytes);
 
         self.ingested_reserved_memory_in_bytes = new_ingested_reserved_memory_in_bytes;
 
@@ -417,6 +409,8 @@ impl ConfigurationManager {
             .await
     }
 
+    pub(crate) fn wal_enabled(&self) -> bool {
+        self.wal_enabled
     }
 
     /// Encode the current configuration into a [`Configuration`](protocol::Configuration)
@@ -628,20 +622,20 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let (storage_engine, configuration_manager) = create_components(&temp_dir).await;
 
-        // The default is 10% of the system's memory.
+        // The default is 50% of the system's memory.
         assert_eq!(
             configuration_manager
                 .read()
                 .await
                 .ingested_reserved_memory_in_bytes(),
-            system::percentage_of_total_memory(10.0)
+            system::percentage_of_total_memory(50.0)
         );
 
         let new_value = 1024;
         configuration_manager
             .write()
             .await
-            .set_ingested_reserved_memory_in_bytes(new_value, storage_engine)
+            .set_ingested_reserved_memory_in_bytes(new_value, &storage_engine)
             .await
             .unwrap();
 
