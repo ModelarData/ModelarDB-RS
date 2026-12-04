@@ -141,10 +141,10 @@ impl DataTransfer {
 mod tests {
     use super::*;
 
-    use modelardb_test::table::{self, NORMAL_TABLE_NAME, TIME_SERIES_TABLE_NAME};
-    use tempfile::{self, TempDir};
+    use modelardb_test::table::{self, TABLE_NAME};
+    use tempfile::TempDir;
 
-    const EXPECTED_TIME_SERIES_TABLE_FILE_SIZE: u64 = 2349;
+    const ROW_COUNT: usize = 10;
 
     // Tests for data transfer component.
     #[tokio::test]
@@ -322,91 +322,68 @@ mod tests {
             *data_transfer
                 .table_size_in_bytes
                 .get(TIME_SERIES_TABLE_NAME)
-                .unwrap(),
-            EXPECTED_TIME_SERIES_TABLE_FILE_SIZE * 2
-        );
-    }
+    /// Create a [`DataTransfer`] component that transfers data between two
+    /// [`DataFolders`](DataFolder) in local [`TempDirs`](TempDir) that both contain the table
+    /// created by [`table::TABLE_SQL`]. The table in the local data folder has `file_count` files
+    /// with [`ROW_COUNT`] rows each.
+    async fn create_data_transfer_with_files(file_count: usize) -> ([TempDir; 2], DataTransfer) {
+        let local_temp_dir = tempfile::tempdir().unwrap();
+        let local_data_folder =
+            Arc::new(DataFolder::open_local(local_temp_dir.path()).await.unwrap());
 
-    /// Create a [`DataFolder`] in a local [`TempDir`] and create a single normal table and a
-    /// single time series table in it.
-    async fn create_local_data_folder_with_tables() -> (TempDir, Arc<DataFolder>) {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let temp_dir_url = temp_dir.path().to_str().unwrap();
-        let local_data_folder = Arc::new(DataFolder::open_local_url(temp_dir_url).await.unwrap());
-
-        // Create a normal table.
-        local_data_folder
-            .create_normal_table(NORMAL_TABLE_NAME, &table::normal_table_schema())
-            .await
-            .unwrap();
-
-        // Create a time series table.
-        let time_series_table_metadata = table::time_series_table_metadata();
-        local_data_folder
-            .create_time_series_table(&time_series_table_metadata)
-            .await
-            .unwrap();
-
-        (temp_dir, local_data_folder)
-    }
-
-    /// Write `batch_write_count` batches to the normal table and the time series table in the local
-    /// data folder and return the total size of the files in each table.
-    async fn write_batches_to_tables(
-        local_data_folder: &DataFolder,
-        batch_write_count: u8,
-    ) -> (u64, u64) {
-        for _ in 0..batch_write_count {
-            // Write to the normal table.
-            local_data_folder
-                .write_record_batches(NORMAL_TABLE_NAME, vec![table::normal_table_record_batch()])
+        let remote_temp_dir = tempfile::tempdir().unwrap();
+        let remote_data_folder = Arc::new(
+            DataFolder::open_local(remote_temp_dir.path())
                 .await
-                .unwrap();
+                .unwrap(),
+        );
 
-            // Write to the time series table.
+        let table_metadata = table::table_metadata();
+        local_data_folder
+            .create_table(&table_metadata)
+            .await
+            .unwrap();
+        remote_data_folder
+            .create_table(&table_metadata)
+            .await
+            .unwrap();
+
+        for _ in 0..file_count {
             local_data_folder
                 .write_record_batches(
-                    TIME_SERIES_TABLE_NAME,
-                    vec![table::compressed_segments_record_batch()],
+                    TABLE_NAME,
+                    &[table::table_record_batch(ROW_COUNT)],
+                    HashSet::new(),
                 )
                 .await
                 .unwrap();
         }
 
-        (
-            table_files_size(local_data_folder, NORMAL_TABLE_NAME).await,
-            table_files_size(local_data_folder, TIME_SERIES_TABLE_NAME).await,
-        )
+        let data_transfer = DataTransfer::new(local_data_folder, remote_data_folder, None);
+
+        ([local_temp_dir, remote_temp_dir], data_transfer)
     }
 
-    /// Return the total size of the files in the table with `table_name` in `local_data_folder`.
-    async fn table_files_size(local_data_folder: &DataFolder, table_name: &str) -> u64 {
-        local_data_folder
-            .table_file_sizes(table_name)
+    /// Return the size of each file in the table in `data_folder`.
+    async fn file_sizes(data_folder: &DataFolder) -> Vec<u64> {
+        let (_version, file_sizes) = data_folder
+            .table_version_and_file_sizes(TABLE_NAME)
             .await
-            .unwrap()
-            .into_iter()
-            .sum()
+            .unwrap();
+
+        file_sizes
     }
 
-    /// Create a data transfer component with a target object store that is deleted once the test is finished.
-    async fn create_data_transfer_component(
-        local_data_folder: Arc<DataFolder>,
-    ) -> (TempDir, DataTransfer) {
-        let target_dir = tempfile::tempdir().unwrap();
-        let target_dir_url = target_dir.path().to_str().unwrap();
-        let remote_data_folder =
-            Arc::new(DataFolder::open_local_url(target_dir_url).await.unwrap());
+    /// Return the number of rows in the table in `data_folder`.
+    async fn row_count(data_folder: &DataFolder) -> usize {
+        let (record_batches, _file_paths) = data_folder
+            .read_record_batches_and_file_paths(TABLE_NAME)
+            .await
+            .unwrap();
 
-        // Set the transfer batch size so that data is transferred if three batches are written.
-        let data_transfer = DataTransfer::try_new(
-            local_data_folder,
-            remote_data_folder,
-            Some(EXPECTED_TIME_SERIES_TABLE_FILE_SIZE * 3 - 1),
-        )
-        .await
-        .unwrap();
-
-        (target_dir, data_transfer)
+        record_batches
+            .iter()
+            .map(|record_batch| record_batch.num_rows())
+            .sum()
     }
 }
