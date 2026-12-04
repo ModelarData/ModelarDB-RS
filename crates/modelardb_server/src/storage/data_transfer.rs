@@ -52,23 +52,6 @@ impl DataTransfer {
         }
     }
 
-    /// Mark the table with `table_name` as dropped. This will prevent data related to the table
-    /// from being transferred to the remote data folder.
-    pub(super) fn mark_table_as_dropped(&mut self, table_name: &str) {
-        self.dropped_tables.insert(table_name.to_owned());
-    }
-
-    /// Remove the table with `table_name` from the tables that are marked as dropped and clear the
-    /// size of the table. Return the number of bytes that were cleared.
-    pub(super) fn clear_table(&mut self, table_name: &str) -> u64 {
-        self.dropped_tables.remove(table_name);
-
-        // Return 0 if compressed data has not been saved for the table yet to avoid returning
-        // an error when a table is dropped before any data is saved.
-        self.table_size_in_bytes
-            .remove(table_name)
-            .map_or(0, |(_table_name, size_in_bytes)| size_in_bytes)
-    }
 
     /// Set the transfer batch size to `new_value`. For each table that compressed data is saved
     /// for, check if the amount of data exceeds `new_value` and transfer all the data if it does.
