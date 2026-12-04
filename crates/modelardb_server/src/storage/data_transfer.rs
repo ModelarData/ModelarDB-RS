@@ -53,20 +53,25 @@ impl DataTransfer {
         }
     }
 
-
-    /// Set the transfer batch size to `new_value`. For each table that compressed data is saved
-    /// for, check if the amount of data exceeds `new_value` and transfer all the data if it does.
-    /// If the value is changed successfully, return [`Ok`], otherwise return
-    /// (`ModelarDbServerError`)[crate::error::ModelarDbServerError].
-    pub(super) async fn set_transfer_batch_size_in_bytes(
-        &mut self,
-        new_value: Option<u64>,
+    /// Transfer the data of the table with `table_name` if its files with the sizes in `file_sizes`
+    /// reach `transfer_batch_size_in_bytes` together. Returns [`Ok`] if the table did not need to
+    /// be transferred or was transferred successfully, otherwise
+    /// [`ModelarDbServerError`](crate::error::ModelarDbServerError).
+    pub(super) async fn transfer_table_if_needed(
+        &self,
+        table_name: &str,
+        file_sizes: &[u64],
     ) -> Result<()> {
-        if let Some(new_batch_size) = new_value {
-            self.transfer_larger_than_threshold(new_batch_size).await?;
-        }
+        let table_size_in_bytes: u64 = file_sizes.iter().sum();
 
-        self.transfer_batch_size_in_bytes = new_value;
+        if self
+            .transfer_batch_size_in_bytes()
+            .is_some_and(|transfer_batch_size_in_bytes| {
+                table_size_in_bytes >= transfer_batch_size_in_bytes
+            })
+        {
+            self.transfer_table(table_name).await?;
+        }
 
         Ok(())
     }
