@@ -25,7 +25,6 @@
 use std::sync::Arc;
 
 use modelardb_storage::data_folder::DataFolder;
-use modelardb_storage::write_ahead_log::WriteAheadLog;
 use modelardb_types::flight::protocol;
 use modelardb_types::functions;
 use modelardb_types::types::MAX_RETENTION_PERIOD_IN_SECONDS;
@@ -34,7 +33,6 @@ use object_store::{Error, ObjectStoreExt, PutPayload};
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use sysinfo::System;
-use tokio::sync::RwLock;
 
 use crate::ServerArgs;
 use crate::cluster::ClusterMode;
@@ -42,13 +40,6 @@ use crate::error::{ModelarDbServerError, Result};
 use crate::storage::StorageEngine;
 
 const CONFIGURATION_FILE_NAME: &str = "modelardbd.toml";
-
-/// The different possible modes for the write-ahead log, assigned when the server is started.
-#[derive(Clone)]
-pub(crate) enum WalMode {
-    Enabled(Arc<RwLock<WriteAheadLog>>),
-    Disabled,
-}
 
 /// The system's unparsed configuration file. The configuration file is stored in a data folder as
 /// [`CONFIGURATION_FILE_NAME`]. It should only be updated through a [`ConfigurationManager`].
