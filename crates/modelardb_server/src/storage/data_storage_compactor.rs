@@ -100,27 +100,24 @@ impl DataStorageCompactor {
     }
 
     /// Compact the table with `table_name` by merging its small files into files of approximately
-    /// `optimize_target_file_size_in_bytes` bytes, vacuuming the files left behind, and resetting
-    /// the table's estimated compactable size. Note that the vacuum can physically delete files
-    /// that an in-progress query is still scanning if `vacuum_retention_period_in_seconds` is very
-    /// low. Returns [`Ok`] if the table was compacted successfully, otherwise
-    /// [`ModelarDbServerError`](crate::error::ModelarDbServerError).
-    async fn compact_table(&self, table_name: &str) -> Result<()> {
+    /// `optimize_target_file_size_in_bytes` bytes and vacuuming the files left behind. Note that the
+    /// vacuum can physically delete files that an in-progress query is still scanning if
+    /// `vacuum_retention_period_in_seconds` is very low. Returns [`Ok`] if the table was compacted
+    /// successfully, otherwise [`ModelarDbServerError`](crate::error::ModelarDbServerError).
+    async fn compact_table(
+        &self,
+        table_name: &str,
+        optimize_target_file_size_in_bytes: u64,
+    ) -> Result<()> {
         debug!("Compacting the storage of the table '{table_name}'.");
 
         self.local_data_folder
-            .optimize_table(table_name, Some(self.optimize_target_file_size_in_bytes))
+            .optimize_table(table_name, Some(optimize_target_file_size_in_bytes))
             .await?;
 
         self.local_data_folder
-            .vacuum_table(table_name, Some(self.vacuum_retention_period_in_seconds))
+            .vacuum_table(table_name, Some(self.vacuum_retention_period_in_seconds()))
             .await?;
-
-        // Reset the estimate so the next compaction only counts data written from now on.
-        *self
-            .estimated_compactable_size_in_bytes
-            .get_mut(table_name)
-            .expect("table_name should be in estimated_compactable_size_in_bytes.") = 0;
 
         Ok(())
     }
