@@ -31,13 +31,11 @@ mod uncompressed_data_buffer;
 mod uncompressed_data_manager;
 
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
 
 use datafusion::arrow::record_batch::RecordBatch;
 use modelardb_types::types::TimeSeriesTableMetadata;
 use tokio::runtime::Handle;
 use tokio::sync::RwLock;
-use tracing::error;
 
 use crate::configuration::{ConfigurationManager, WalMode};
 use crate::data_folders::DataFolders;
@@ -68,8 +66,6 @@ pub struct StorageEngine {
     compressed_data_manager: Arc<CompressedDataManager>,
     /// Track how much memory is left for storing uncompressed and compressed data.
     memory_pool: Arc<MemoryPool>,
-    /// Threads used for ingestion, compression, and writing.
-    join_handles: Vec<JoinHandle<()>>,
     /// Unbounded channels used by the threads to communicate.
     channels: Arc<Channels>,
     /// The mode of the write-ahead log used to determine whether data is logged before ingestion.
@@ -94,11 +90,7 @@ impl StorageEngine {
             configuration_manager.compressed_reserved_memory_in_bytes(),
         ));
 
-        // Create a handle to the Tokio runtime that can be used in the threads.
-        let runtime_handle = Handle::current();
-
         // Create threads and shared channels.
-        let mut join_handles = vec![];
         let channels = Arc::new(Channels::new());
 
         // Create the uncompressed data manager.
@@ -110,42 +102,6 @@ impl StorageEngine {
             )
             .await?,
         );
-
-        {
-            let runtime_handle = runtime_handle.clone();
-            let uncompressed_data_manager = uncompressed_data_manager.clone();
-
-            Self::start_threads(
-                configuration_manager.ingestion_threads(),
-                "Ingestion",
-                move || {
-                    if let Err(error) =
-                        uncompressed_data_manager.process_uncompressed_messages(runtime_handle)
-                    {
-                        error!("Failed to receive uncompressed message due to: {}", error);
-                    };
-                },
-                &mut join_handles,
-            )?;
-        }
-
-        {
-            let runtime_handle = runtime_handle.clone();
-            let uncompressed_data_manager = uncompressed_data_manager.clone();
-
-            Self::start_threads(
-                configuration_manager.compression_threads(),
-                "Compression",
-                move || {
-                    if let Err(error) =
-                        uncompressed_data_manager.process_compressor_messages(runtime_handle)
-                    {
-                        error!("Failed to receive compressor message due to: {}", error);
-                    };
-                },
-                &mut join_handles,
-            )?;
-        }
 
         // Create the compressed data manager.
         let data_storage_compactor = DataStorageCompactor::try_new(
@@ -178,54 +134,13 @@ impl StorageEngine {
             wal_mode.clone(),
         ));
 
-        {
-            let runtime_handle = runtime_handle.clone();
-            let compressed_data_manager = compressed_data_manager.clone();
-
-            Self::start_threads(
-                configuration_manager.writer_threads(),
-                "Writer",
-                move || {
-                    if let Err(error) =
-                        compressed_data_manager.process_compressed_messages(runtime_handle)
-                    {
-                        error!("Failed to receive compressed message due to: {}", error);
-                    };
-                },
-                &mut join_handles,
-            )?;
-        }
-
         Ok(Self {
             uncompressed_data_manager,
             compressed_data_manager,
             memory_pool,
-            join_handles,
             channels,
             wal_mode,
         })
-    }
-
-    /// Start `num_threads` threads with `name` that executes `function` and whose [`JoinHandle`] is
-    /// added to `join_handles.
-    fn start_threads<F>(
-        num_threads: u8,
-        name: &str,
-        function: F,
-        join_handles: &mut Vec<JoinHandle<()>>,
-    ) -> Result<()>
-    where
-        F: FnOnce() + Send + Clone + 'static,
-    {
-        for thread_number in 0..num_threads {
-            let join_handle = thread::Builder::new()
-                .name(format!("{name} {thread_number}"))
-                .spawn(function.clone())?;
-
-            join_handles.push(join_handle);
-        }
-
-        Ok(())
     }
 
     /// Pass `record_batch` to [`CompressedDataManager`]. Return [`Ok`] if `record_batch` was
@@ -310,21 +225,15 @@ impl StorageEngine {
         }
     }
 
-    /// Flush all the data the [`StorageEngine`] is currently storing in memory to disk and stop all
-    /// the threads. If all the data is successfully flushed to disk and all the threads stopped,
-    /// return [`Ok`], otherwise return [`ModelarDbServerError`]. This method is purposely `&mut
-    /// self` instead of `self` so it can be called through an Arc.
+    /// Flush all the data the [`StorageEngine`] is currently storing in memory to disk. If all the
+    /// data is successfully flushed to disk, return [`Ok`], otherwise return
+    /// [`ModelarDbServerError`]. This method is purposely `&mut self` instead of `self` so it can
+    /// be called through an Arc.
     pub(super) fn close(&mut self) -> Result<()> {
         self.channels.ingested_data_sender.send(Message::Stop)?;
 
         // Wait until all the data in the storage engine has been flushed.
         self.channels.result_receiver.recv()??;
-
-        self.join_handles
-            .drain(..)
-            .for_each(|join_handle: JoinHandle<()>| {
-                join_handle.join().expect("Thread should not panic.")
-            });
 
         Ok(())
     }
