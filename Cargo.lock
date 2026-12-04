@@ -1466,24 +1466,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crossbeam-channel"
-version = "0.5.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
-name = "crossbeam-queue"
-version = "0.3.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
 name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3684,8 +3666,6 @@ dependencies = [
  "async-trait",
  "bytes",
  "clap",
- "crossbeam-channel",
- "crossbeam-queue",
  "dashmap",
  "datafusion",
  "deltalake",
@@ -3699,7 +3679,6 @@ dependencies = [
  "modelardb_test",
  "modelardb_types",
  "object_store",
- "proptest",
  "prost",
  "rand 0.10.3",
  "serde",
@@ -3707,6 +3686,7 @@ dependencies = [
  "sysinfo 0.39.6",
  "tempfile",
  "tokio",
+ "tokio-util",
  "toml",
  "tonic",
  "tower",

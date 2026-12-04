@@ -29,28 +29,26 @@ async-trait = "0.1.89"
 bytes = "1.12.1"
 chrono = "0.4.45"
 clap = { version = "4.6.7", features = ["derive", "env"] }
-crossbeam-channel = "0.5.17"
-crossbeam-queue = "0.3.14"
 dashmap = "6.2.1"
 datafusion = "55.1.0"
 datafusion-proto = "55.1.0"
 delta_kernel = { package = "buoyant_kernel", version = "0.28.1" }
-deltalake = { git = "https://github.com/modelardata/delta-rs.git", branch="bug/macos-validation" }
+deltalake = { git = "https://github.com/modelardata/delta-rs.git", branch = "bug/macos-validation" }
 dirs = "7.0.0"
 futures = "0.3.32"
 http = "1.5.0"
 http-body-util = "0.1.5"
 itertools = "0.15.0"
 log = "0.4.34"
-modelardb_auth = { path = "crates/modelardb_auth"}
-modelardb_compression = { path = "crates/modelardb_compression"}
-modelardb_embedded = { path = "crates/modelardb_embedded"}
-modelardb_storage = { path = "crates/modelardb_storage"}
-modelardb_test = { path = "crates/modelardb_test"}
-modelardb_types = { path = "crates/modelardb_types"}
+modelardb_auth = { path = "crates/modelardb_auth" }
+modelardb_compression = { path = "crates/modelardb_compression" }
+modelardb_embedded = { path = "crates/modelardb_embedded" }
+modelardb_storage = { path = "crates/modelardb_storage" }
+modelardb_test = { path = "crates/modelardb_test" }
+modelardb_types = { path = "crates/modelardb_types" }
 object_store = "0.13.2"
 parquet = { version = "59.0.0", default-features = false }
-proptest = { version = "1.11.0", features = ["attr-macro"]}
+proptest = { version = "1.11.0", features = ["attr-macro"] }
 prost = "0.14.4"
 prost-build = "0.14.4"
 protox = "0.9.1"
@@ -62,6 +60,7 @@ sqlparser = "0.62.0"
 sysinfo = "0.39.6"
 tempfile = "3.27.0"
 tokio = "1.53.1"
+tokio-util = "0.7.20"
 toml = "1.1.6"
 tonic = "0.14.6"
 tower = "0.5.3"

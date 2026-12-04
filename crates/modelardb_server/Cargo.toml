@@ -28,8 +28,6 @@ arrow-flight.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 clap.workspace = true
-crossbeam-channel.workspace = true
-crossbeam-queue.workspace = true
 dashmap.workspace = true
 datafusion.workspace = true
 deltalake = { workspace = true, features = ["datafusion"] }
@@ -47,6 +45,7 @@ serde.workspace = true
 sqlparser.workspace = true
 sysinfo.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+tokio-util.workspace = true
 toml.workspace = true
 tonic.workspace = true
 tower.workspace = true
@@ -59,7 +58,6 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "registry"] }
 [dev-dependencies]
 modelardb_test.workspace = true
 modelardb_auth = { workspace = true, features = ["testing"] }
-proptest.workspace = true
 tempfile.workspace = true
 
 [package.metadata.cargo-machete]
