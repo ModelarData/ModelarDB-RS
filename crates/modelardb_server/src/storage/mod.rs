@@ -47,15 +47,6 @@ use crate::storage::types::{Channels, MemoryPool, Message};
 use crate::storage::uncompressed_data_buffer::IngestedDataBuffer;
 use crate::storage::uncompressed_data_manager::UncompressedDataManager;
 
-/// The folder storing spilled uncompressed data buffers in the local data folder.
-const UNCOMPRESSED_DATA_FOLDER: &str = "buffers";
-
-/// The capacity of each uncompressed data buffer as the number of elements in the buffer where each
-/// element is a [`Timestamp`](modelardb_types::types::Timestamp) and a
-/// [`Value`](modelardb_types::types::Value). Note that the resulting size of the buffer has to be a
-/// multiple of 64 bytes to avoid the actual capacity being larger than the requested due to
-/// internal alignment when allocating memory for the two array builders.
-pub static UNCOMPRESSED_DATA_BUFFER_CAPACITY: usize = 64 * 1024;
 
 /// Manages all uncompressed and compressed data, both while being stored in memory during ingestion
 /// and when persisted to disk afterward.
