@@ -147,92 +147,61 @@ mod tests {
 
     use std::collections::HashSet;
 
-    use modelardb_test::table::{self, TABLE_NAME};
+    use modelardb_test::table::{self, TABLE_NAME, files_in_table_folder};
     use tempfile::TempDir;
 
     const OPTIMIZE_TARGET_FILE_SIZE_IN_BYTES: u64 = 1024 * 1024;
     const VACUUM_RETENTION_PERIOD_IN_SECONDS: u64 = 0;
     const BATCH_COUNT: usize = 3;
 
-    // Tests for try_new().
+    // Tests for compact_table_if_needed().
     #[tokio::test]
-    async fn test_initialize_estimate_from_existing_small_files() {
-        let (_temp_dir, local_data_folder) = create_local_data_folder_with_table().await;
-        write_batches_to_table(&local_data_folder, BATCH_COUNT).await;
+    async fn test_compact_table_when_small_files_reach_target() {
+        let (temp_dir, compactor) = create_data_storage_compactor_with_files().await;
 
-        // The compactor is created after the data is written, so its estimate includes the small
-        // files already on disk.
-        let compactor = create_data_storage_compactor(local_data_folder.clone()).await;
-
-        let expected_estimate: u64 = local_data_folder
-            .table_file_sizes(TIME_SERIES_TABLE_NAME)
-            .await
-            .unwrap()
-            .into_iter()
-            .sum();
-        assert!(expected_estimate > 0);
-
-        assert_eq!(
-            *compactor
-                .estimated_compactable_size_in_bytes
-                .get(TIME_SERIES_TABLE_NAME)
-                .unwrap(),
-            expected_estimate
-        );
-    }
-
-    #[tokio::test]
-    async fn test_initialize_estimate_excludes_files_at_or_above_target() {
-        let (_temp_dir, local_data_folder) = create_local_data_folder_with_table().await;
-        write_batches_to_table(&local_data_folder, BATCH_COUNT).await;
-
-        // With a one-byte target, every existing file is already at or above the target, so none of
-        // them count towards the compactable backlog.
-        let compactor = DataStorageCompactor::try_new(local_data_folder.clone(), 1, 0)
-            .await
-            .unwrap();
-
-        assert_eq!(table_file_count(&local_data_folder), BATCH_COUNT);
-
-        assert_eq!(
-            *compactor
-                .estimated_compactable_size_in_bytes
-                .get(TIME_SERIES_TABLE_NAME)
-                .unwrap(),
-            0
-        );
-    }
-
-    // Tests for increase_estimated_compactable_size().
-    #[tokio::test]
-    async fn test_compact_table_when_estimate_reaches_target() {
-        let (_temp_dir, local_data_folder) = create_local_data_folder_with_table().await;
-        let compactor = create_data_storage_compactor(local_data_folder.clone()).await;
-
-        write_batches_to_table(&local_data_folder, BATCH_COUNT).await;
-
-        let initial_file_count = table_file_count(&local_data_folder);
-        assert_eq!(initial_file_count, BATCH_COUNT);
-
+        // A target that is equal to the total size of the files makes them compactable together.
+        let initial_file_sizes = file_sizes(&compactor.local_data_folder).await;
         compactor
-            .increase_estimated_compactable_size(
-                TIME_SERIES_TABLE_NAME,
-                OPTIMIZE_TARGET_FILE_SIZE_IN_BYTES,
+            .compact_table_if_needed(
+                TABLE_NAME,
+                &initial_file_sizes,
+                initial_file_sizes.iter().sum(),
             )
             .await
             .unwrap();
 
-        // The small files should have been compacted into a single file.
-        assert_eq!(table_file_count(&local_data_folder), 1);
+        // The small files should be merged into a single file and the merged files vacuumed.
+        assert_eq!(file_sizes(&compactor.local_data_folder).await.len(), 1);
+        assert_eq!(files_in_table_folder(&temp_dir).len(), 2);
+    }
 
-        // The estimate should have been reset after compacting.
-        assert_eq!(
-            *compactor
-                .estimated_compactable_size_in_bytes
-                .get(TIME_SERIES_TABLE_NAME)
-                .unwrap(),
-            0
-        );
+    #[tokio::test]
+    async fn test_do_not_compact_table_when_small_files_are_below_target() {
+        let (temp_dir, compactor) = create_data_storage_compactor_with_files().await;
+
+        let file_sizes = file_sizes(&compactor.local_data_folder).await;
+        compactor
+            .compact_table_if_needed(TABLE_NAME, &file_sizes, OPTIMIZE_TARGET_FILE_SIZE_IN_BYTES)
+            .await
+            .unwrap();
+
+        // No files should be merged since the small files do not reach the target together.
+        assert_eq!(files_in_table_folder(&temp_dir).len(), BATCH_COUNT + 1);
+    }
+
+    #[tokio::test]
+    async fn test_do_not_compact_table_when_files_are_at_or_above_target() {
+        let (temp_dir, compactor) = create_data_storage_compactor_with_files().await;
+
+        // With a one-byte target, every file is already at or above the target, so none of them
+        // are compactable.
+        let file_sizes = file_sizes(&compactor.local_data_folder).await;
+        compactor
+            .compact_table_if_needed(TABLE_NAME, &file_sizes, 1)
+            .await
+            .unwrap();
+
+        assert_eq!(files_in_table_folder(&temp_dir).len(), BATCH_COUNT + 1);
     }
 
     #[tokio::test]
