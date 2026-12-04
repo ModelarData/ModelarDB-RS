@@ -237,16 +237,6 @@ impl StorageEngine {
         self.memory_pool.remaining_ingested_memory_in_bytes()
     }
 
-    /// Mark the table with `table_name` as dropped in the data transfer component. This will prevent
-    /// data related to the table from being transferred to the remote data folder.
-    pub(super) async fn mark_table_as_dropped(&self, table_name: &str) {
-        if let Some(ref mut data_transfer) =
-            *self.compressed_data_manager.data_transfer.write().await
-        {
-            data_transfer.mark_table_as_dropped(table_name)
-        }
-    }
-
     /// Remove the table with `table_name` from the tables that are marked as dropped and clear the
     /// size of the table in the data transfer component. Return the number of bytes that were cleared.
     pub(super) async fn clear_table(&self, table_name: &str) -> u64 {
