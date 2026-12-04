@@ -152,29 +152,4 @@ impl StorageEngine {
             ))
         }
     }
-
-    /// Flush all the data the [`StorageEngine`] is currently storing in memory to disk. If all the
-    /// data is successfully flushed to disk, return [`Ok`], otherwise return
-    /// [`ModelarDbServerError`]. This method is purposely `&mut self` instead of `self` so it can
-    /// be called through an Arc.
-    pub(super) fn close(&mut self) -> Result<()> {
-        self.channels.ingested_data_sender.send(Message::Stop)?;
-
-        // Wait until all the data in the storage engine has been flushed.
-        self.channels.result_receiver.recv()??;
-
-        Ok(())
-    }
-
-    /// Remove the table with `table_name` from the tables that are marked as dropped and clear the
-    /// size of the table in the data transfer component. Return the number of bytes that were cleared.
-    pub(super) async fn clear_table(&self, table_name: &str) -> u64 {
-        if let Some(ref mut data_transfer) =
-            *self.compressed_data_manager.data_transfer.write().await
-        {
-            data_transfer.clear_table(table_name)
-        } else {
-            0
-        }
-    }
 }
