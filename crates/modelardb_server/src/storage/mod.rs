@@ -132,55 +132,6 @@ impl StorageEngine {
         })
     }
 
-    /// Pass `data_points` to [`UncompressedDataManager`]. Return [`Ok`] if all of the data points
-    /// were successfully inserted, otherwise return [`ModelarDbServerError`].
-    pub(super) async fn insert_data_points(
-        &mut self,
-        time_series_table_metadata: Arc<TimeSeriesTableMetadata>,
-        multivariate_data_points: RecordBatch,
-    ) -> Result<()> {
-        // Write to the write-ahead log if enabled to ensure termination never loses data.
-        let maybe_batch_id =
-            if let WalMode::Enabled(write_ahead_log) = &self.wal_mode {
-                // We use a read lock since the specific log file is locked internally before writing.
-                let write_ahead_log = write_ahead_log.read().await;
-                Some(write_ahead_log.append_to_table_log(
-                    &time_series_table_metadata.name,
-                    &multivariate_data_points,
-                )?)
-            } else {
-                None
-            };
-
-        self.insert_data_points_with_batch_id(
-            time_series_table_metadata,
-            multivariate_data_points,
-            maybe_batch_id,
-        )
-    }
-
-    /// Pass `data_points` to [`UncompressedDataManager`] with an optional batch id given to the
-    /// data by the WAL. Return [`Ok`] if all of the data points were successfully inserted,
-    /// otherwise return [`ModelarDbServerError`].
-    pub(super) fn insert_data_points_with_batch_id(
-        &mut self,
-        time_series_table_metadata: Arc<TimeSeriesTableMetadata>,
-        multivariate_data_points: RecordBatch,
-        maybe_batch_id: Option<u64>,
-    ) -> Result<()> {
-        self.memory_pool
-            .wait_for_ingested_memory(multivariate_data_points.get_array_memory_size() as u64);
-
-        self.channels
-            .ingested_data_sender
-            .send(Message::Data(IngestedDataBuffer::new(
-                time_series_table_metadata,
-                multivariate_data_points,
-                maybe_batch_id,
-            )))
-            .map_err(|error| error.into())
-    }
-
     /// Flush all the data the [`StorageEngine`] is currently storing in memory to disk. If all the
     /// data is successfully flushed to disk, return [`Ok`], otherwise return
     /// [`ModelarDbServerError`].
