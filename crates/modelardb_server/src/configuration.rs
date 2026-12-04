@@ -468,7 +468,8 @@ mod tests {
     #[tokio::test]
     async fn test_configuration_file_is_created_if_it_does_not_exist() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (_storage_engine, configuration_manager) = create_components(&temp_dir).await;
+        let (_storage_engine, configuration_manager) =
+            create_components(&temp_dir, default_args()).await;
 
         let configuration_from_manager = &configuration_manager.read().await.configuration_file;
         let configuration_from_file = configuration_from_file(&temp_dir).await;
@@ -497,7 +498,8 @@ mod tests {
             .await
             .unwrap();
 
-        let (_storage_engine, configuration_manager) = create_components(&temp_dir).await;
+        let (_storage_engine, configuration_manager) =
+            create_components(&temp_dir, default_args()).await;
 
         let configuration_file_from_manager = configuration_manager
             .read()
@@ -639,7 +641,8 @@ mod tests {
     #[tokio::test]
     async fn test_set_ingested_reserved_memory_in_bytes() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (storage_engine, configuration_manager) = create_components(&temp_dir).await;
+        let (storage_engine, configuration_manager) =
+            create_components(&temp_dir, default_args()).await;
 
         // The default is 50% of the system's memory.
         assert_eq!(
@@ -713,7 +716,8 @@ mod tests {
     #[tokio::test]
     async fn test_set_transfer_batch_size_in_bytes() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (storage_engine, configuration_manager) = create_components(&temp_dir).await;
+        let (storage_engine, configuration_manager) =
+            create_components(&temp_dir, default_args()).await;
 
         assert_eq!(
             configuration_manager
@@ -750,7 +754,8 @@ mod tests {
     #[tokio::test]
     async fn test_set_segment_size_threshold_in_bytes() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (_storage_engine, configuration_manager) = create_components(&temp_dir).await;
+        let (storage_engine, configuration_manager) =
+            create_components(&temp_dir, default_args()).await;
 
         assert_eq!(
             configuration_manager
@@ -786,8 +791,8 @@ mod tests {
     #[tokio::test]
     async fn test_set_segment_size_threshold_in_bytes_with_wal_disabled() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (_storage_engine, configuration_manager) = create_components(&temp_dir).await;
-        configuration_manager.write().await.wal_mode = WalMode::Disabled;
+        let args = ServerArgs::parse_from(["modelardbd", "--wal-enabled", "false", "edge", "data"]);
+        let (storage_engine, configuration_manager) = create_components(&temp_dir, args).await;
 
         let result = configuration_manager
             .write()
@@ -804,7 +809,8 @@ mod tests {
     #[tokio::test]
     async fn test_set_optimize_target_file_size_in_bytes() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (storage_engine, configuration_manager) = create_components(&temp_dir).await;
+        let (storage_engine, configuration_manager) =
+            create_components(&temp_dir, default_args()).await;
 
         assert_eq!(
             configuration_manager
@@ -840,7 +846,8 @@ mod tests {
     #[tokio::test]
     async fn test_set_optimize_target_file_size_in_bytes_rejects_zero() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (storage_engine, configuration_manager) = create_components(&temp_dir).await;
+        let (storage_engine, configuration_manager) =
+            create_components(&temp_dir, default_args()).await;
 
         let result = configuration_manager
             .write()
@@ -857,7 +864,8 @@ mod tests {
     #[tokio::test]
     async fn test_set_vacuum_retention_period_in_seconds() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (storage_engine, configuration_manager) = create_components(&temp_dir).await;
+        let (storage_engine, configuration_manager) =
+            create_components(&temp_dir, default_args()).await;
 
         assert_eq!(
             configuration_manager
@@ -893,7 +901,8 @@ mod tests {
     #[tokio::test]
     async fn test_set_vacuum_retention_period_in_seconds_rejects_too_large_value() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (storage_engine, configuration_manager) = create_components(&temp_dir).await;
+        let (storage_engine, configuration_manager) =
+            create_components(&temp_dir, default_args()).await;
 
         let result = configuration_manager
             .write()
