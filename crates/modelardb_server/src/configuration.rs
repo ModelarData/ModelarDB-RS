@@ -47,6 +47,9 @@ const CONFIGURATION_FILE_NAME: &str = "modelardbd.toml";
 struct ConfigurationFile {
     /// Amount of memory to reserve for storing ingested data.
     ingested_reserved_memory: String,
+    /// The amount of data a table's buffer of ingested data can hold before it is written to the
+    /// local data folder.
+    buffer_size_threshold: String,
     /// The amount of data that is required before transferring a batch of data to the remote object
     /// store. If [`None`], data is only transferred on an explicit flush.
     transfer_batch_size: Option<String>,
@@ -74,6 +77,8 @@ impl ConfigurationFile {
             self.ingested_reserved_memory = value;
         }
 
+        if let Some(value) = args.buffer_size_threshold {
+            self.buffer_size_threshold = value;
         }
 
         if let Some(value) = args.transfer_batch_size {
@@ -119,6 +124,7 @@ impl Default for ConfigurationFile {
     fn default() -> Self {
         Self {
             ingested_reserved_memory: "50%".to_owned(),
+            buffer_size_threshold: "64 MIB".to_owned(),
             transfer_batch_size: Some("64 MIB".to_owned()),
             segment_size_threshold: "64 MIB".to_owned(),
             optimize_target_file_size: "64 MIB".to_owned(),
@@ -139,6 +145,9 @@ pub struct ConfigurationManager {
     cluster_mode: ClusterMode,
     /// Amount of memory in bytes to reserve for storing ingested data.
     ingested_reserved_memory_in_bytes: u64,
+    /// The number of bytes a table's buffer of ingested data can hold before it is written to the
+    /// local data folder.
+    buffer_size_threshold_in_bytes: u64,
     /// The number of bytes that are required before transferring a batch of data to the remote
     /// object store. If [`None`], data is only transferred on an explicit flush.
     transfer_batch_size_in_bytes: Option<u64>,
@@ -205,6 +214,8 @@ impl ConfigurationManager {
             &configuration_file.ingested_reserved_memory,
             total_memory_in_bytes,
         )?;
+        let buffer_size_threshold_in_bytes =
+            functions::parse_size_argument(&configuration_file.buffer_size_threshold, None)?;
         let transfer_batch_size_in_bytes =
             if let Some(transfer_batch_size) = &configuration_file.transfer_batch_size {
                 Some(functions::parse_size_argument(transfer_batch_size, None)?)
@@ -240,6 +251,7 @@ impl ConfigurationManager {
             configuration_file,
             cluster_mode,
             ingested_reserved_memory_in_bytes,
+            buffer_size_threshold_in_bytes,
             transfer_batch_size_in_bytes,
             segment_size_threshold_in_bytes,
             optimize_target_file_size_in_bytes,
@@ -276,14 +288,25 @@ impl ConfigurationManager {
             .await
     }
 
+    pub(crate) fn buffer_size_threshold_in_bytes(&self) -> u64 {
+        self.buffer_size_threshold_in_bytes
     }
 
+    /// Set the new value and update the buffer size threshold in `storage_engine`. If the new
+    /// configuration could not be saved to the configuration file, return
     /// [`ModelarDbServerError`].
+    pub(crate) async fn set_buffer_size_threshold_in_bytes(
         &mut self,
+        new_buffer_size_threshold_in_bytes: u64,
+        storage_engine: &StorageEngine,
     ) -> Result<()> {
+        storage_engine.set_buffer_size_threshold_in_bytes(new_buffer_size_threshold_in_bytes);
 
+        self.buffer_size_threshold_in_bytes = new_buffer_size_threshold_in_bytes;
 
         // Update the configuration file.
+        self.configuration_file.buffer_size_threshold =
+            self.buffer_size_threshold_in_bytes.to_string();
         self.configuration_file
             .save_to_toml(&self.local_data_folder)
             .await
@@ -418,6 +441,7 @@ impl ConfigurationManager {
     pub(crate) fn encode_and_serialize(&self) -> Vec<u8> {
         let configuration = protocol::Configuration {
             ingested_reserved_memory_in_bytes: self.ingested_reserved_memory_in_bytes,
+            buffer_size_threshold_in_bytes: self.buffer_size_threshold_in_bytes,
             transfer_batch_size_in_bytes: self.transfer_batch_size_in_bytes,
             segment_size_threshold_in_bytes: self.segment_size_threshold_in_bytes,
             wal_enabled: self.wal_enabled,
@@ -466,6 +490,7 @@ mod tests {
 
         let input_configuration_file = ConfigurationFile {
             ingested_reserved_memory: "1".to_owned(),
+            buffer_size_threshold: "1".to_owned(),
             transfer_batch_size: Some("1".to_owned()),
             segment_size_threshold: "1".to_owned(),
             optimize_target_file_size: "1".to_owned(),
@@ -655,18 +680,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_set_buffer_size_threshold_in_bytes() {
         let temp_dir = tempfile::tempdir().unwrap();
+        let (storage_engine, configuration_manager) =
+            create_components(&temp_dir, default_args()).await;
 
         assert_eq!(
             configuration_manager
                 .read()
                 .await
+                .buffer_size_threshold_in_bytes(),
+            64 * 1024 * 1024
         );
 
         let new_value = 1024;
         configuration_manager
             .write()
             .await
+            .set_buffer_size_threshold_in_bytes(new_value, &storage_engine)
             .await
             .unwrap();
 
@@ -674,11 +705,13 @@ mod tests {
             configuration_manager
                 .read()
                 .await
+                .buffer_size_threshold_in_bytes(),
             new_value
         );
 
         let configuration_from_file = configuration_from_file(&temp_dir).await;
         assert_eq!(
+            configuration_from_file.buffer_size_threshold,
             new_value.to_string()
         );
     }
