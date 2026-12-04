@@ -224,78 +224,33 @@ mod tests {
         );
     }
 
+    // Tests for transfer_table().
     #[tokio::test]
-    async fn test_mark_table_as_dropped() {
-        let (_temp_dir, local_data_folder) = create_local_data_folder_with_tables().await;
+    async fn test_transfer_table() {
+        let (_temp_dirs, data_transfer) = create_data_transfer_with_files(2).await;
 
-        let (_target_dir, mut data_transfer) =
-            create_data_transfer_component(local_data_folder.clone()).await;
+        data_transfer.transfer_table(TABLE_NAME).await.unwrap();
 
-        data_transfer.mark_table_as_dropped(TIME_SERIES_TABLE_NAME);
-        assert!(
-            data_transfer
-                .dropped_tables
-                .contains(TIME_SERIES_TABLE_NAME)
+        assert_eq!(row_count(&data_transfer.local_data_folder).await, 0);
+        assert_eq!(
+            row_count(&data_transfer.remote_data_folder).await,
+            ROW_COUNT * 2
         );
     }
 
     #[tokio::test]
-    async fn test_clear_table_size() {
-        let (_temp_dir, local_data_folder) = create_local_data_folder_with_tables().await;
+    async fn test_transfer_empty_table() {
+        let (_temp_dirs, data_transfer) = create_data_transfer_with_files(0).await;
 
-        let (_target_dir, mut data_transfer) =
-            create_data_transfer_component(local_data_folder.clone()).await;
-        let (_normal_table_files_size, time_series_table_files_size) =
-            write_batches_to_tables(&local_data_folder, 1).await;
+        data_transfer.transfer_table(TABLE_NAME).await.unwrap();
 
-        data_transfer
-            .increase_table_size(TIME_SERIES_TABLE_NAME, time_series_table_files_size)
+        // Nothing should be committed to the remote table.
+        let remote_delta_table = data_transfer
+            .remote_data_folder
+            .delta_table(TABLE_NAME)
             .await
             .unwrap();
-
-        data_transfer.mark_table_as_dropped(TIME_SERIES_TABLE_NAME);
-
-        assert_eq!(
-            data_transfer.clear_table(TIME_SERIES_TABLE_NAME),
-            EXPECTED_TIME_SERIES_TABLE_FILE_SIZE
-        );
-
-        // The table should be removed from the in-memory tracking of compressed files and removed
-        // from the dropped tables.
-        assert!(
-            !data_transfer
-                .table_size_in_bytes
-                .contains_key(TIME_SERIES_TABLE_NAME)
-        );
-
-        assert!(data_transfer.dropped_tables.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_increase_transfer_batch_size_in_bytes() {
-        let (_temp_dir, local_data_folder) = create_local_data_folder_with_tables().await;
-
-        write_batches_to_tables(&local_data_folder, 2).await;
-        let (_, mut data_transfer) = create_data_transfer_component(local_data_folder).await;
-
-        data_transfer
-            .set_transfer_batch_size_in_bytes(Some(EXPECTED_TIME_SERIES_TABLE_FILE_SIZE * 10))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            data_transfer.transfer_batch_size_in_bytes,
-            Some(EXPECTED_TIME_SERIES_TABLE_FILE_SIZE * 10)
-        );
-
-        // Data should not have been transferred.
-        assert_eq!(
-            *data_transfer
-                .table_size_in_bytes
-                .get(TIME_SERIES_TABLE_NAME)
-                .unwrap(),
-            EXPECTED_TIME_SERIES_TABLE_FILE_SIZE * 2
-        );
+        assert_eq!(remote_delta_table.version(), Some(0));
     }
 
     // Tests for the settings.
