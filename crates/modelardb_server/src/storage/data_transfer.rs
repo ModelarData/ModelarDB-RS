@@ -70,25 +70,6 @@ impl DataTransfer {
         Ok(())
     }
 
-    /// Transfer all compressed files from tables currently using more than `threshold` bytes in the
-    /// data folder to the remote object store. Return [`Ok`] if all files were transferred
-    /// successfully, otherwise [`ModelarDbServerError`](crate::error::ModelarDbServerError). Note
-    /// that if the function fails, some of the compressed files may still have been transferred.
-    /// Since the data is transferred separately for each table, the function can be called again if
-    /// it failed.
-    pub(crate) async fn transfer_larger_than_threshold(&self, threshold: u64) -> Result<()> {
-        // The clone is performed to not create a deadlock with transfer_data().
-        for table_name_size_in_bytes in self.table_size_in_bytes.clone().iter() {
-            let table_name = table_name_size_in_bytes.key();
-            let size_in_bytes = table_name_size_in_bytes.value();
-
-            if size_in_bytes > &threshold {
-                self.transfer_data(table_name).await?;
-            }
-        }
-
-        Ok(())
-    }
 
     /// Transfer the data stored locally for the table with `table_name` to the remote object store.
     /// Once successfully transferred, the data is deleted from local storage. Return [`Ok`] if the
