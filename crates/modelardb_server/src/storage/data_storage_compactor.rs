@@ -125,24 +125,37 @@ impl DataStorageCompactor {
         Ok(())
     }
 
+    /// Return the target size, in bytes, of the files produced when a table is optimized.
+    pub(super) fn optimize_target_file_size_in_bytes(&self) -> u64 {
+        self.optimize_target_file_size_in_bytes
+            .load(Ordering::Relaxed)
+    }
+
     /// Set the target size, in bytes, of the files produced when a table is optimized to
-    /// `new_optimize_target_file_size_in_bytes`. The new target takes effect the next time each
-    /// table is written to. Tables are not re-compacted here to keep configuration updates cheap
-    /// and to avoid having to re-check all files on disk to see if they are compactable.
+    /// `new_optimize_target_file_size_in_bytes`.
     pub(super) fn set_optimize_target_file_size_in_bytes(
-        &mut self,
+        &self,
         new_optimize_target_file_size_in_bytes: u64,
     ) {
-        self.optimize_target_file_size_in_bytes = new_optimize_target_file_size_in_bytes;
+        self.optimize_target_file_size_in_bytes
+            .store(new_optimize_target_file_size_in_bytes, Ordering::Relaxed);
+    }
+
+    /// Return the retention period, in seconds, used when a table is vacuumed as part of
+    /// compaction.
+    fn vacuum_retention_period_in_seconds(&self) -> u64 {
+        self.vacuum_retention_period_in_seconds
+            .load(Ordering::Relaxed)
     }
 
     /// Set the retention period, in seconds, used when a table is vacuumed as part of compaction to
     /// `new_vacuum_retention_period_in_seconds`.
     pub(super) fn set_vacuum_retention_period_in_seconds(
-        &mut self,
+        &self,
         new_vacuum_retention_period_in_seconds: u64,
     ) {
-        self.vacuum_retention_period_in_seconds = new_vacuum_retention_period_in_seconds;
+        self.vacuum_retention_period_in_seconds
+            .store(new_vacuum_retention_period_in_seconds, Ordering::Relaxed);
     }
 }
 
