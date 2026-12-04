@@ -46,9 +46,10 @@ pub(super) struct TableState {
     pub(super) buffer: RwLock<TableBuffer>,
     /// Lock taken by operations that remove files from the table in the local data folder, i.e.,
     /// compaction, transfer, OPTIMIZE, TRUNCATE, and DROP, as they conflict with each other. It
-    /// holds the version of the table and the optimize target file size the periodic maintenance
-    /// last checked the table for compaction with, so the check is skipped until either changes.
-    pub(super) maintenance: Mutex<Option<(Option<u64>, u64)>>,
+    /// holds the version of the table the periodic maintenance last checked for compaction, so the
+    /// check is skipped until the table changes. A new optimize target file size is therefore only
+    /// used for a table once the table version changes.
+    pub(super) maintenance: Mutex<Option<u64>>,
     /// Whether the table has been dropped. It is set while both locks are held, so it can be read
     /// while holding either of them.
     dropped: AtomicBool,
