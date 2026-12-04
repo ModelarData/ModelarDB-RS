@@ -177,43 +177,4 @@ impl StorageEngine {
             0
         }
     }
-
-    /// Set the transfer batch size in the data transfer component to `new_value` if it exists. If a
-    /// data transfer component does not exist, or the value could not be changed, return
-    /// [`ModelarDbServerError`].
-    pub(super) async fn set_transfer_batch_size_in_bytes(
-        &self,
-        new_value: Option<u64>,
-    ) -> Result<()> {
-        if let Some(ref mut data_transfer) =
-            *self.compressed_data_manager.data_transfer.write().await
-        {
-            data_transfer
-                .set_transfer_batch_size_in_bytes(new_value)
-                .await
-        } else {
-            Err(ModelarDbServerError::InvalidState(
-                "Storage engine is not configured to transfer data.".to_owned(),
-            ))
-        }
-    }
-
-    /// Set the target file size used when automatically compacting a table's storage to `new_value`.
-    pub(super) async fn set_optimize_target_file_size_in_bytes(&self, new_value: u64) {
-        self.compressed_data_manager
-            .data_storage_compactor
-            .write()
-            .await
-            .set_optimize_target_file_size_in_bytes(new_value);
-    }
-
-    /// Set the retention period used when automatically vacuuming a table during compaction to
-    /// `new_value`.
-    pub(super) async fn set_vacuum_retention_period_in_seconds(&self, new_value: u64) {
-        self.compressed_data_manager
-            .data_storage_compactor
-            .write()
-            .await
-            .set_vacuum_retention_period_in_seconds(new_value);
-    }
 }
