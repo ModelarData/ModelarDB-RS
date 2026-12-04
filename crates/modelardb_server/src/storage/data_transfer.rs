@@ -49,6 +49,7 @@ impl DataTransfer {
         Self {
             local_data_folder,
             remote_data_folder,
+            transfer_batch_size_in_bytes: Mutex::new(transfer_batch_size_in_bytes),
         }
     }
 
@@ -112,6 +113,28 @@ impl DataTransfer {
         debug!("Transferred {current_size_in_bytes} bytes to the remote table '{table_name}'.");
 
         Ok(())
+    }
+
+    /// Return the number of bytes that are required before transferring a batch of data to the
+    /// remote Delta Lake. If [`None`], data is only transferred on an explicit flush.
+    fn transfer_batch_size_in_bytes(&self) -> Option<u64> {
+        *self
+            .transfer_batch_size_in_bytes
+            .lock()
+            .expect("Mutex should not be poisoned.")
+    }
+
+    /// Set the number of bytes that are required before transferring a batch of data to the remote
+    /// Delta Lake to `new_transfer_batch_size_in_bytes`. The new size takes effect the next time
+    /// each table is checked for transfer.
+    pub(super) fn set_transfer_batch_size_in_bytes(
+        &self,
+        new_transfer_batch_size_in_bytes: Option<u64>,
+    ) {
+        *self
+            .transfer_batch_size_in_bytes
+            .lock()
+            .expect("Mutex should not be poisoned.") = new_transfer_batch_size_in_bytes;
     }
 }
 
