@@ -920,13 +920,11 @@ mod tests {
         toml::from_str::<ConfigurationFile>(&file_content).unwrap()
     }
 
-    /// Create a [`StorageEngine`] and a [`ConfigurationManager`].
+    /// Create a [`StorageEngine`] and a [`ConfigurationManager`] with the settings in `args`.
     async fn create_components(
         temp_dir: &TempDir,
-    ) -> (
-        Arc<RwLock<StorageEngine>>,
-        Arc<RwLock<ConfigurationManager>>,
-    ) {
+        args: ServerArgs,
+    ) -> (Arc<StorageEngine>, Arc<RwLock<ConfigurationManager>>) {
         let local_url = temp_dir.path().to_str().unwrap();
         let local_data_folder = Arc::new(DataFolder::open_local_url(local_url).await.unwrap());
 
@@ -945,25 +943,19 @@ mod tests {
             .await
             .unwrap();
 
-        let configuration_manager = Arc::new(RwLock::new(
-            ConfigurationManager::try_new(
-                local_data_folder.clone(),
-                ClusterMode::MultiNode(cluster),
-                default_args(),
-            )
+        let configuration_manager = ConfigurationManager::try_new(
+            local_data_folder.clone(),
+            ClusterMode::MultiNode(cluster),
+            args,
+        )
+        .await
+        .unwrap();
+
+        let storage_engine = StorageEngine::try_new(&data_folders, &configuration_manager)
             .await
-            .unwrap(),
-        ));
+            .unwrap();
 
-        let wal_mode = configuration_manager.read().await.wal_mode().clone();
-
-        let storage_engine = Arc::new(RwLock::new(
-            StorageEngine::try_new(data_folders, wal_mode, &configuration_manager)
-                .await
-                .unwrap(),
-        ));
-
-        (storage_engine, configuration_manager)
+        (storage_engine, Arc::new(RwLock::new(configuration_manager)))
     }
 
     fn default_args() -> ServerArgs {
