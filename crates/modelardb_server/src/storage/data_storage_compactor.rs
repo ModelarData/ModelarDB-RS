@@ -13,75 +13,51 @@
  * limitations under the License.
  */
 
-//! Support for automatically compacting the compressed data stored on disk. As compressed data is
-//! saved, many small Apache Parquet files accumulate for each table. This component compacts a
-//! table by merging those small files into fewer larger ones and vacuuming the files left behind,
-//! reducing storage use and query time.
+//! Support for automatically compacting the data stored on disk. As ingested data is flushed, many
+//! small Apache Parquet files accumulate for each table. This component compacts a table by merging
+//! those small files into fewer larger ones and vacuuming the files left behind, reducing storage
+//! use and query time.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use dashmap::DashMap;
 use modelardb_storage::data_folder::DataFolder;
 use tracing::debug;
 
 use crate::error::Result;
 
 /// Compacts each table by merging the many small Apache Parquet files that accumulate for it into
-/// fewer larger files and vacuuming the files left behind. The component accumulates an estimate of
-/// how much compactable data each table has and, once the estimate reaches the target file size,
-/// compacts that table. The component only operates on the local data folder.
+/// fewer larger files and vacuuming the files left behind. A table is compacted once its files that
+/// are smaller than the target size reach the target size together. The component only operates on
+/// the local data folder.
 pub(super) struct DataStorageCompactor {
-    /// The data folder containing all compressed data managed by the
+    /// The data folder containing all data managed by the
     /// [`StorageEngine`](crate::storage::StorageEngine).
     local_data_folder: Arc<DataFolder>,
     /// The target size, in bytes, of the files produced when a table is optimized. A table is
-    /// compacted once its `estimated_compactable_size_in_bytes` reaches this size, so the same
+    /// compacted once its files that are smaller than this size reach it together, so the same
     /// value decides both when to compact and how large the optimized files are.
-    optimize_target_file_size_in_bytes: u64,
+    optimize_target_file_size_in_bytes: AtomicU64,
     /// The retention period, in seconds, used when a table is vacuumed as part of compaction.
     /// Note that a very low value can let the vacuum physically delete files that an in-progress
     /// query is still scanning, causing that query to fail.
-    vacuum_retention_period_in_seconds: u64,
-    /// Map from table names to an estimate of how many bytes each table has in files smaller than
-    /// the target size. The estimate over-approximates the on-disk size since it is increased by
-    /// the in-memory size of the compressed data, so it ignores the compression applied by Apache
-    /// Parquet. Note that it is not reduced when a table is truncated by the data transfer
-    /// component for simplicity.
-    estimated_compactable_size_in_bytes: DashMap<String, u64>,
+    vacuum_retention_period_in_seconds: AtomicU64,
 }
 
 impl DataStorageCompactor {
     /// Create a new [`DataStorageCompactor`] that compacts the tables in `local_data_folder`,
     /// producing files of approximately `optimize_target_file_size_in_bytes` bytes and vacuuming
-    /// with a retention period of `vacuum_retention_period_in_seconds` seconds. The estimate for
-    /// each table is initialized with the combined size of its files smaller than the target size,
-    /// so small files written before a restart are not forgotten. If the files in `local_data_folder`
-    /// could not be read, return [`ModelarDbServerError`](crate::error::ModelarDbServerError).
-    pub(super) async fn try_new(
+    /// with a retention period of `vacuum_retention_period_in_seconds` seconds.
+    pub(super) fn new(
         local_data_folder: Arc<DataFolder>,
         optimize_target_file_size_in_bytes: u64,
         vacuum_retention_period_in_seconds: u64,
-    ) -> Result<Self> {
-        let table_names = local_data_folder.table_names().await?;
-
-        let estimated_compactable_size_in_bytes = DashMap::with_capacity(table_names.len());
-        for table_name in table_names {
-            let compactable_size_in_bytes: u64 = local_data_folder
-                .table_file_sizes(&table_name)
-                .await?
-                .into_iter()
-                .filter(|size_in_bytes| *size_in_bytes < optimize_target_file_size_in_bytes)
-                .sum();
-
-            estimated_compactable_size_in_bytes.insert(table_name, compactable_size_in_bytes);
-        }
-
-        Ok(Self {
+    ) -> Self {
+        Self {
             local_data_folder,
-            optimize_target_file_size_in_bytes,
-            vacuum_retention_period_in_seconds,
-            estimated_compactable_size_in_bytes,
-        })
+            optimize_target_file_size_in_bytes: AtomicU64::new(optimize_target_file_size_in_bytes),
+            vacuum_retention_period_in_seconds: AtomicU64::new(vacuum_retention_period_in_seconds),
+        }
     }
 
     /// Increase the estimated compactable size of the table with `table_name` by `size_in_bytes`.
