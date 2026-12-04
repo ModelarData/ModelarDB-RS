@@ -60,40 +60,25 @@ impl DataStorageCompactor {
         }
     }
 
-    /// Increase the estimated compactable size of the table with `table_name` by `size_in_bytes`.
-    /// If the estimate has reached `optimize_target_file_size_in_bytes`, the table is compacted.
-    /// The trigger assumes each newly written file is smaller than the target size. If the target
-    /// is set below the size of a typical file, compaction is attempted on nearly every write, but
-    /// is a harmless no-op. Returns [`Ok`] if the table did not need compacting or was compacted
-    /// successfully, otherwise [`ModelarDbServerError`](crate::error::ModelarDbServerError).
-    pub(super) async fn increase_estimated_compactable_size(
+    /// Compact the table with `table_name` if its files with the sizes in `file_sizes` that are
+    /// smaller than `optimize_target_file_size_in_bytes` reach it together. The target is given by
+    /// the caller, so the caller knows which target the table was checked with. Returns [`Ok`] if
+    /// the table did not need compacting or was compacted successfully, otherwise
+    /// [`ModelarDbServerError`](crate::error::ModelarDbServerError).
+    pub(super) async fn compact_table_if_needed(
         &self,
         table_name: &str,
-        size_in_bytes: u64,
+        file_sizes: &[u64],
+        optimize_target_file_size_in_bytes: u64,
     ) -> Result<()> {
-        // entry() is not used as it would require the allocation of a new String for each lookup as
-        // it must be given as a K, while get_mut() accepts the key as a &K so one K can be used.
-        if !self
-            .estimated_compactable_size_in_bytes
-            .contains_key(table_name)
-        {
-            self.estimated_compactable_size_in_bytes
-                .insert(table_name.to_owned(), 0);
-        }
-        *self
-            .estimated_compactable_size_in_bytes
-            .get_mut(table_name)
-            .unwrap() += size_in_bytes;
+        let compactable_size_in_bytes: u64 = file_sizes
+            .iter()
+            .filter(|size_in_bytes| **size_in_bytes < optimize_target_file_size_in_bytes)
+            .sum();
 
-        let estimate_reached_target = *self
-            .estimated_compactable_size_in_bytes
-            .get(table_name)
-            .expect("table_name should have been added to estimated_compactable_size_in_bytes.")
-            .value()
-            >= self.optimize_target_file_size_in_bytes;
-
-        if estimate_reached_target {
-            self.compact_table(table_name).await?;
+        if compactable_size_in_bytes >= optimize_target_file_size_in_bytes {
+            self.compact_table(table_name, optimize_target_file_size_in_bytes)
+                .await?;
         }
 
         Ok(())
