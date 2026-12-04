@@ -731,7 +731,7 @@ mod tests {
         configuration_manager
             .write()
             .await
-            .set_transfer_batch_size_in_bytes(Some(new_value), storage_engine)
+            .set_transfer_batch_size_in_bytes(Some(new_value), &storage_engine)
             .await
             .unwrap();
 
@@ -769,7 +769,7 @@ mod tests {
         configuration_manager
             .write()
             .await
-            .set_segment_size_threshold_in_bytes(new_value)
+            .set_segment_size_threshold_in_bytes(new_value, &storage_engine)
             .await
             .unwrap();
 
@@ -797,7 +797,7 @@ mod tests {
         let result = configuration_manager
             .write()
             .await
-            .set_segment_size_threshold_in_bytes(1)
+            .set_segment_size_threshold_in_bytes(1, &storage_engine)
             .await;
 
         assert_eq!(
@@ -824,7 +824,7 @@ mod tests {
         configuration_manager
             .write()
             .await
-            .set_optimize_target_file_size_in_bytes(new_value, storage_engine)
+            .set_optimize_target_file_size_in_bytes(new_value, &storage_engine)
             .await
             .unwrap();
 
@@ -852,7 +852,7 @@ mod tests {
         let result = configuration_manager
             .write()
             .await
-            .set_optimize_target_file_size_in_bytes(0, storage_engine)
+            .set_optimize_target_file_size_in_bytes(0, &storage_engine)
             .await;
 
         assert_eq!(
@@ -879,7 +879,7 @@ mod tests {
         configuration_manager
             .write()
             .await
-            .set_vacuum_retention_period_in_seconds(new_value, storage_engine)
+            .set_vacuum_retention_period_in_seconds(new_value, &storage_engine)
             .await
             .unwrap();
 
@@ -909,7 +909,7 @@ mod tests {
             .await
             .set_vacuum_retention_period_in_seconds(
                 MAX_RETENTION_PERIOD_IN_SECONDS + 1,
-                storage_engine,
+                &storage_engine,
             )
             .await;
 
