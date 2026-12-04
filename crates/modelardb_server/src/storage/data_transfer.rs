@@ -298,30 +298,18 @@ mod tests {
         );
     }
 
+    // Tests for the settings.
     #[tokio::test]
-    async fn test_set_transfer_batch_size_in_bytes_to_none() {
-        let (_temp_dir, local_data_folder) = create_local_data_folder_with_tables().await;
+    async fn test_set_transfer_batch_size_in_bytes() {
+        let (_temp_dirs, data_transfer) = create_data_transfer_with_files(0).await;
 
-        write_batches_to_tables(&local_data_folder, 2).await;
-        let (_, mut data_transfer) = create_data_transfer_component(local_data_folder).await;
+        data_transfer.set_transfer_batch_size_in_bytes(Some(1));
+        assert_eq!(data_transfer.transfer_batch_size_in_bytes(), Some(1));
 
-        assert_eq!(
-            data_transfer.transfer_batch_size_in_bytes,
-            Some(EXPECTED_TIME_SERIES_TABLE_FILE_SIZE * 3 - 1)
-        );
+        data_transfer.set_transfer_batch_size_in_bytes(None);
+        assert_eq!(data_transfer.transfer_batch_size_in_bytes(), None);
+    }
 
-        data_transfer
-            .set_transfer_batch_size_in_bytes(None)
-            .await
-            .unwrap();
-
-        assert_eq!(data_transfer.transfer_batch_size_in_bytes, None);
-
-        // Data should not have been transferred.
-        assert_eq!(
-            *data_transfer
-                .table_size_in_bytes
-                .get(TIME_SERIES_TABLE_NAME)
     /// Create a [`DataTransfer`] component that transfers data between two
     /// [`DataFolders`](DataFolder) in local [`TempDirs`](TempDir) that both contain the table
     /// created by [`table::TABLE_SQL`]. The table in the local data folder has `file_count` files
