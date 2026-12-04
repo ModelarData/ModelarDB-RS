@@ -14,82 +14,41 @@
  */
 
 //! Support for efficiently transferring data to a remote object store. Data saved locally on disk
-//! is managed here until it is of a sufficient size to be transferred efficiently.
+//! is kept there until it is of a sufficient size to be transferred efficiently.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use dashmap::DashMap;
-use deltalake::arrow::array::RecordBatch;
-use futures::TryStreamExt;
 use modelardb_storage::data_folder::DataFolder;
 use tracing::debug;
 
 use crate::error::Result;
 
-// TODO: Handle the case where a connection can not be established when transferring data.
-// TODO: Handle deleting the files after the transfer is complete in a safe way to avoid
-//       transferring the same data multiple times.
-
-pub struct DataTransfer {
-    /// The data folder containing all compressed data managed by the
+/// Transfers the data of each table in the local data folder to the remote data folder once the
+/// files of the table reach the transfer batch size together. The transferred files are removed
+/// from the local data folder, while files written during the transfer are kept.
+pub(super) struct DataTransfer {
+    /// The data folder containing all data managed by the
     /// [`StorageEngine`](crate::storage::StorageEngine).
     local_data_folder: Arc<DataFolder>,
     /// The data folder that the data should be transferred to.
     remote_data_folder: Arc<DataFolder>,
-    /// Map from table names to the current size of the table in bytes.
-    table_size_in_bytes: DashMap<String, u64>,
     /// The number of bytes that are required before transferring a batch of data to the remote
     /// Delta Lake. If [`None`], data is only transferred on an explicit flush.
-    transfer_batch_size_in_bytes: Option<u64>,
-    /// Tables that have been dropped and should not be transferred to the remote data folder.
-    dropped_tables: HashSet<String>,
+    transfer_batch_size_in_bytes: Mutex<Option<u64>>,
 }
 
 impl DataTransfer {
-    /// Create a new data transfer instance and initialize it with the data already in
-    /// `local_data_folder_path`. If `local_data_folder_path` or a path within
-    /// `local_data_folder_path` could not be read, return
-    /// [`ModelarDbServerError`](crate::error::ModelarDbServerError).
-    pub async fn try_new(
+    /// Create a new [`DataTransfer`] that transfers the data in `local_data_folder` to
+    /// `remote_data_folder` once a table's files reach `transfer_batch_size_in_bytes` together.
+    pub(super) fn new(
         local_data_folder: Arc<DataFolder>,
         remote_data_folder: Arc<DataFolder>,
         transfer_batch_size_in_bytes: Option<u64>,
-    ) -> Result<Self> {
-        let table_names = local_data_folder.table_names().await?;
-
-        // The size of tables is computed manually as datafusion_table_statistics() is not exact.
-        let table_size_in_bytes = DashMap::with_capacity(table_names.len());
-        for table_name in table_names {
-            let size_in_bytes: u64 = local_data_folder
-                .table_file_sizes(&table_name)
-                .await?
-                .into_iter()
-                .sum();
-
-            table_size_in_bytes.insert(table_name, size_in_bytes);
-        }
-
-        let data_transfer = Self {
+    ) -> Self {
+        Self {
             local_data_folder,
             remote_data_folder,
-            table_size_in_bytes: table_size_in_bytes.clone(),
-            transfer_batch_size_in_bytes,
-            dropped_tables: HashSet::new(),
-        };
-
-        // Check if data should be transferred immediately.
-        for table_name_size_in_bytes in table_size_in_bytes.iter() {
-            let table_name = &table_name_size_in_bytes.key();
-            let size_in_bytes = table_name_size_in_bytes.value();
-
-            if transfer_batch_size_in_bytes.is_some_and(|batch_size| size_in_bytes >= &batch_size) {
-                data_transfer.transfer_data(table_name).await?;
-            }
-        }
-
-        Ok(data_transfer)
-    }
 
     /// Increase the size of the table with `table_name` by `size_in_bytes`.
     pub async fn increase_table_size(&self, table_name: &str, size_in_bytes: u64) -> Result<()> {
