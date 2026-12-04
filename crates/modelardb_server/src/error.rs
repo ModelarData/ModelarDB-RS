@@ -21,11 +21,10 @@ use std::io::Error as IoError;
 use std::num::ParseIntError;
 use std::result::Result as StdResult;
 
-use crossbeam_channel::RecvError as CrossbeamRecvError;
-use crossbeam_channel::SendError as CrossbeamSendError;
 use datafusion::arrow::error::ArrowError;
 use datafusion::error::DataFusionError;
 use deltalake::errors::DeltaTableError;
+use modelardb_compression::error::ModelarDbCompressionError;
 use modelardb_storage::error::ModelarDbStorageError;
 use modelardb_types::error::ModelarDbTypesError;
 use object_store::Error as ObjectStoreError;
@@ -45,10 +44,6 @@ pub type Result<T> = StdResult<T, ModelarDbServerError>;
 pub enum ModelarDbServerError {
     /// Error returned by Apache Arrow.
     Arrow(ArrowError),
-    /// Error returned by Crossbeam when sending data.
-    CrossbeamSend(String),
-    /// Error returned by Crossbeam when receiving data.
-    CrossbeamRecv(String),
     /// Error returned by Apache DataFusion.
     DataFusion(DataFusionError),
     /// Error returned by Delta Lake.
@@ -59,6 +54,8 @@ pub enum ModelarDbServerError {
     InvalidState(String),
     /// Error returned from IO operations.
     Io(IoError),
+    /// Error returned by modelardb_compression.
+    ModelarDbCompression(ModelarDbCompressionError),
     /// Error returned by modelardb_storage.
     ModelarDbStorage(ModelarDbStorageError),
     /// Error returned by modelardb_types.
@@ -87,13 +84,14 @@ impl Display for ModelarDbServerError {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         match self {
             Self::Arrow(reason) => write!(f, "Arrow Error: {reason}"),
-            Self::CrossbeamSend(reason) => write!(f, "Crossbeam Send Error: {reason}"),
-            Self::CrossbeamRecv(reason) => write!(f, "Crossbeam Recv Error: {reason}"),
             Self::DataFusion(reason) => write!(f, "DataFusion Error: {reason}"),
             Self::DeltaLake(reason) => write!(f, "Delta Lake Error: {reason}"),
             Self::InvalidArgument(reason) => write!(f, "Invalid Argument Error: {reason}"),
             Self::InvalidState(reason) => write!(f, "Invalid State Error: {reason}"),
             Self::Io(reason) => write!(f, "IO Error: {reason}"),
+            Self::ModelarDbCompression(reason) => {
+                write!(f, "ModelarDB Compression Error: {reason}")
+            }
             Self::ModelarDbStorage(reason) => write!(f, "ModelarDB Storage Error: {reason}"),
             Self::ModelarDbTypes(reason) => write!(f, "ModelarDB Types Error: {reason}"),
             Self::ObjectStore(reason) => write!(f, "Object Store Error: {reason}"),
@@ -114,13 +112,12 @@ impl Error for ModelarDbServerError {
         // Return the error that caused self to occur if one exists.
         match self {
             Self::Arrow(reason) => Some(reason),
-            Self::CrossbeamSend(_reason) => None,
-            Self::CrossbeamRecv(_reason) => None,
             Self::DataFusion(reason) => Some(reason),
             Self::DeltaLake(reason) => Some(reason),
             Self::InvalidArgument(_reason) => None,
             Self::InvalidState(_reason) => None,
             Self::Io(reason) => Some(reason),
+            Self::ModelarDbCompression(reason) => Some(reason),
             Self::ModelarDbStorage(reason) => Some(reason),
             Self::ModelarDbTypes(reason) => Some(reason),
             Self::ObjectStore(reason) => Some(reason),
@@ -142,18 +139,6 @@ impl From<ArrowError> for ModelarDbServerError {
     }
 }
 
-impl<T> From<CrossbeamSendError<T>> for ModelarDbServerError {
-    fn from(error: CrossbeamSendError<T>) -> Self {
-        Self::CrossbeamSend(error.to_string())
-    }
-}
-
-impl From<CrossbeamRecvError> for ModelarDbServerError {
-    fn from(error: CrossbeamRecvError) -> Self {
-        Self::CrossbeamRecv(error.to_string())
-    }
-}
-
 impl From<DataFusionError> for ModelarDbServerError {
     fn from(error: DataFusionError) -> Self {
         Self::DataFusion(error)
@@ -169,6 +154,12 @@ impl From<DeltaTableError> for ModelarDbServerError {
 impl From<IoError> for ModelarDbServerError {
     fn from(error: IoError) -> Self {
         Self::Io(error)
+    }
+}
+
+impl From<ModelarDbCompressionError> for ModelarDbServerError {
+    fn from(error: ModelarDbCompressionError) -> Self {
+        Self::ModelarDbCompression(error)
     }
 }
 
@@ -236,4 +227,9 @@ impl From<TonicTransportError> for ModelarDbServerError {
     fn from(error: TonicTransportError) -> Self {
         Self::TonicTransport(error)
     }
+}
+
+/// Return a [`ModelarDbServerError`] indicating that a table with `table_name` does not exist.
+pub(crate) fn table_does_not_exist_error(table_name: &str) -> ModelarDbServerError {
+    ModelarDbServerError::InvalidArgument(format!("Table with name '{table_name}' does not exist."))
 }
