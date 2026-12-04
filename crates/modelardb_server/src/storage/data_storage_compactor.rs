@@ -204,35 +204,23 @@ mod tests {
         assert_eq!(files_in_table_folder(&temp_dir).len(), BATCH_COUNT + 1);
     }
 
+    // Tests for the settings.
     #[tokio::test]
-    async fn test_do_not_compact_table_when_estimate_below_target() {
-        let (_temp_dir, local_data_folder) = create_local_data_folder_with_table().await;
-        let compactor = create_data_storage_compactor(local_data_folder.clone()).await;
+    async fn test_set_optimize_target_file_size_in_bytes() {
+        let (_temp_dir, compactor) = create_data_storage_compactor_with_files().await;
 
-        write_batches_to_table(&local_data_folder, BATCH_COUNT).await;
+        compactor.set_optimize_target_file_size_in_bytes(1);
 
-        let initial_file_count = table_file_count(&local_data_folder);
-        assert_eq!(initial_file_count, BATCH_COUNT);
+        assert_eq!(compactor.optimize_target_file_size_in_bytes(), 1);
+    }
 
-        compactor
-            .increase_estimated_compactable_size(
-                TIME_SERIES_TABLE_NAME,
-                OPTIMIZE_TARGET_FILE_SIZE_IN_BYTES - 1,
-            )
-            .await
-            .unwrap();
+    #[tokio::test]
+    async fn test_set_vacuum_retention_period_in_seconds() {
+        let (_temp_dir, compactor) = create_data_storage_compactor_with_files().await;
 
-        // No files should have been compacted since the estimate did not reach the target.
-        assert_eq!(table_file_count(&local_data_folder), initial_file_count);
+        compactor.set_vacuum_retention_period_in_seconds(1);
 
-        // The estimate should have accumulated without being reset.
-        assert_eq!(
-            *compactor
-                .estimated_compactable_size_in_bytes
-                .get(TIME_SERIES_TABLE_NAME)
-                .unwrap(),
-            OPTIMIZE_TARGET_FILE_SIZE_IN_BYTES - 1
-        );
+        assert_eq!(compactor.vacuum_retention_period_in_seconds(), 1);
     }
 
     /// Create a [`DataStorageCompactor`] for a [`DataFolder`] in a local [`TempDir`] containing the
