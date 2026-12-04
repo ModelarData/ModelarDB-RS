@@ -71,46 +71,40 @@ impl DataTransfer {
         Ok(())
     }
 
+    /// Transfer the data stored locally for the table with `table_name` to the remote data folder.
+    /// Once transferred, the files containing the data are removed from the local data folder.
+    /// Data written to the table during the transfer is not removed. Returns [`Ok`] if the data was
+    /// transferred successfully, otherwise [`ModelarDbServerError`](crate::error::ModelarDbServerError).
+    /// Note that if the files could not be removed after the data was written to the remote data
+    /// folder, the data is transferred again by the next transfer.
+    pub(super) async fn transfer_table(&self, table_name: &str) -> Result<()> {
+        let (record_batches, file_paths) = self
+            .local_data_folder
+            .read_record_batches_and_file_paths(table_name)
+            .await?;
 
-    /// Transfer the data stored locally for the table with `table_name` to the remote object store.
-    /// Once successfully transferred, the data is deleted from local storage. Return [`Ok`] if the
-    /// files were transferred successfully, otherwise
-    /// [`ModelarDbServerError`](crate::error::ModelarDbServerError).
-    async fn transfer_data(&self, table_name: &str) -> Result<()> {
-        // Check if the table has been dropped and should not be transferred.
-        if self.dropped_tables.contains(table_name) {
-            debug!("Table '{table_name}' has been dropped and data will not be transferred.");
+        // An empty table is not transferred since there is no data to transfer.
+        if file_paths.is_empty() {
             return Ok(());
         }
 
-        // All data will be transferred so the current size in bytes is also the amount of data that
-        // will be transferred.
-        let current_size_in_bytes = *self
-            .table_size_in_bytes
-            .get(table_name)
-            .expect("table_size_in_bytes should contain table_name since the table contains data.")
-            .value();
+        debug!(
+            "Transferring {} files for the table '{table_name}'.",
+            file_paths.len()
+        );
 
-        let local_delta_table = self.local_data_folder.delta_table(table_name).await?;
-
-        // Read the data that is currently stored for the table with table_name.
-        let (_table, stream) = local_delta_table.scan_table().await?;
-        let record_batches: Vec<RecordBatch> = stream.try_collect().await?;
-
-        debug!("Transferring {current_size_in_bytes} bytes for the table '{table_name}'.",);
-
-        // Write the data to the remote Delta Lake.
         self.remote_data_folder
-            .write_record_batches(table_name, record_batches)
+            .write_record_batches(table_name, &record_batches, HashSet::new())
             .await?;
 
-        // Delete the data that has been transferred to the remote Delta Lake.
-        self.local_data_folder.truncate_table(table_name).await?;
+        self.local_data_folder
+            .remove_files(table_name, &file_paths)
+            .await?;
 
-        // Remove the transferred data from the in-memory tracking of compressed files.
-        *self.table_size_in_bytes.get_mut(table_name).unwrap() -= current_size_in_bytes;
-
-        debug!("Transferred {current_size_in_bytes} bytes to the remote table '{table_name}'.");
+        debug!(
+            "Transferred {} files to the remote table '{table_name}'.",
+            file_paths.len()
+        );
 
         Ok(())
     }
