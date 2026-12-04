@@ -166,16 +166,6 @@ impl StorageEngine {
         Ok(())
     }
 
-    /// Change the amount of memory for ingested data in bytes according to `value_change`.
-    pub(super) async fn adjust_ingested_remaining_memory_in_bytes(&self, value_change: i64) {
-        self.memory_pool.adjust_ingested_memory(value_change)
-    }
-
-    /// Return the amount of memory available for ingested data in bytes.
-    pub(super) fn remaining_ingested_memory_in_bytes(&self) -> i64 {
-        self.memory_pool.remaining_ingested_memory_in_bytes()
-    }
-
     /// Remove the table with `table_name` from the tables that are marked as dropped and clear the
     /// size of the table in the data transfer component. Return the number of bytes that were cleared.
     pub(super) async fn clear_table(&self, table_name: &str) -> u64 {
