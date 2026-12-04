@@ -47,10 +47,6 @@ const CONFIGURATION_FILE_NAME: &str = "modelardbd.toml";
 struct ConfigurationFile {
     /// Amount of memory to reserve for storing ingested time series.
     ingested_reserved_memory: String,
-    /// Amount of memory to reserve for storing uncompressed data buffers.
-    uncompressed_reserved_memory: String,
-    /// Amount of memory to reserve for storing compressed data buffers.
-    compressed_reserved_memory: String,
     /// The amount of data that is required before transferring a batch of data to the remote object
     /// store. If [`None`], data is only transferred on an explicit flush.
     transfer_batch_size: Option<String>,
@@ -78,12 +74,6 @@ impl ConfigurationFile {
             self.ingested_reserved_memory = value;
         }
 
-        if let Some(value) = args.uncompressed_reserved_memory {
-            self.uncompressed_reserved_memory = value;
-        }
-
-        if let Some(value) = args.compressed_reserved_memory {
-            self.compressed_reserved_memory = value;
         }
 
         if let Some(value) = args.transfer_batch_size {
@@ -129,8 +119,6 @@ impl Default for ConfigurationFile {
     fn default() -> Self {
         Self {
             ingested_reserved_memory: "10%".to_owned(),
-            uncompressed_reserved_memory: "10%".to_owned(),
-            compressed_reserved_memory: "30%".to_owned(),
             transfer_batch_size: Some("64 MIB".to_owned()),
             segment_size_threshold: "64 MIB".to_owned(),
             optimize_target_file_size: "64 MIB".to_owned(),
@@ -151,10 +139,6 @@ pub struct ConfigurationManager {
     cluster_mode: ClusterMode,
     /// Amount of memory in bytes to reserve for storing ingested time series.
     ingested_reserved_memory_in_bytes: u64,
-    /// Amount of memory in bytes to reserve for storing uncompressed data buffers.
-    uncompressed_reserved_memory_in_bytes: u64,
-    /// Amount of memory in bytes to reserve for storing compressed data buffers.
-    compressed_reserved_memory_in_bytes: u64,
     /// The number of bytes that are required before transferring a batch of data to the remote
     /// object store. If [`None`], data is only transferred on an explicit flush.
     transfer_batch_size_in_bytes: Option<u64>,
@@ -228,14 +212,6 @@ impl ConfigurationManager {
             &configuration_file.ingested_reserved_memory,
             total_memory_in_bytes,
         )?;
-        let uncompressed_reserved_memory_in_bytes = functions::parse_size_argument(
-            &configuration_file.uncompressed_reserved_memory,
-            total_memory_in_bytes,
-        )?;
-        let compressed_reserved_memory_in_bytes = functions::parse_size_argument(
-            &configuration_file.compressed_reserved_memory,
-            total_memory_in_bytes,
-        )?;
         let transfer_batch_size_in_bytes =
             if let Some(transfer_batch_size) = &configuration_file.transfer_batch_size {
                 Some(functions::parse_size_argument(transfer_batch_size, None)?)
@@ -284,8 +260,6 @@ impl ConfigurationManager {
             configuration_file,
             cluster_mode,
             ingested_reserved_memory_in_bytes,
-            uncompressed_reserved_memory_in_bytes,
-            compressed_reserved_memory_in_bytes,
             transfer_batch_size_in_bytes,
             segment_size_threshold_in_bytes,
             optimize_target_file_size_in_bytes,
@@ -333,68 +307,14 @@ impl ConfigurationManager {
             .await
     }
 
-    pub(crate) fn uncompressed_reserved_memory_in_bytes(&self) -> u64 {
-        self.uncompressed_reserved_memory_in_bytes
     }
 
-    /// Set the new value and update the amount of memory for uncompressed data in the storage
-    /// engine. If the memory could not be updated because a buffer could not be spilled or if the
-    /// new configuration could not be saved to the configuration file, return
     /// [`ModelarDbServerError`].
-    pub(crate) async fn set_uncompressed_reserved_memory_in_bytes(
         &mut self,
-        new_uncompressed_reserved_memory_in_bytes: u64,
-        storage_engine: Arc<RwLock<StorageEngine>>,
     ) -> Result<()> {
-        // Since the storage engine only keeps track of the remaining reserved memory, calculate
-        // how much the value should change.
-        let value_change = new_uncompressed_reserved_memory_in_bytes as i64
-            - self.uncompressed_reserved_memory_in_bytes as i64;
 
-        storage_engine
-            .write()
-            .await
-            .adjust_uncompressed_remaining_memory_in_bytes(value_change)
-            .await?;
-
-        self.uncompressed_reserved_memory_in_bytes = new_uncompressed_reserved_memory_in_bytes;
 
         // Update the configuration file.
-        self.configuration_file.uncompressed_reserved_memory =
-            self.uncompressed_reserved_memory_in_bytes.to_string();
-        self.configuration_file
-            .save_to_toml(&self.local_data_folder)
-            .await
-    }
-
-    pub(crate) fn compressed_reserved_memory_in_bytes(&self) -> u64 {
-        self.compressed_reserved_memory_in_bytes
-    }
-
-    /// Set the new value and update the amount of memory for compressed data in the storage engine.
-    /// If the memory could not be updated because a buffer could not be saved to disk or if the new
-    /// configuration could not be saved to the configuration file, return [`ModelarDbServerError`].
-    pub(crate) async fn set_compressed_reserved_memory_in_bytes(
-        &mut self,
-        new_compressed_reserved_memory_in_bytes: u64,
-        storage_engine: Arc<RwLock<StorageEngine>>,
-    ) -> Result<()> {
-        // Since the storage engine only keeps track of the remaining reserved memory, calculate
-        // how much the value should change.
-        let value_change = new_compressed_reserved_memory_in_bytes as i64
-            - self.compressed_reserved_memory_in_bytes as i64;
-
-        storage_engine
-            .write()
-            .await
-            .adjust_compressed_remaining_memory_in_bytes(value_change)
-            .await?;
-
-        self.compressed_reserved_memory_in_bytes = new_compressed_reserved_memory_in_bytes;
-
-        // Update the configuration file.
-        self.configuration_file.compressed_reserved_memory =
-            self.compressed_reserved_memory_in_bytes.to_string();
         self.configuration_file
             .save_to_toml(&self.local_data_folder)
             .await
@@ -537,8 +457,6 @@ impl ConfigurationManager {
     pub(crate) fn encode_and_serialize(&self) -> Vec<u8> {
         let configuration = protocol::Configuration {
             ingested_reserved_memory_in_bytes: self.ingested_reserved_memory_in_bytes,
-            uncompressed_reserved_memory_in_bytes: self.uncompressed_reserved_memory_in_bytes,
-            compressed_reserved_memory_in_bytes: self.compressed_reserved_memory_in_bytes,
             transfer_batch_size_in_bytes: self.transfer_batch_size_in_bytes,
             segment_size_threshold_in_bytes: self.segment_size_threshold_in_bytes,
             ingestion_threads: self.ingestion_threads as u32,
@@ -590,8 +508,6 @@ mod tests {
 
         let input_configuration_file = ConfigurationFile {
             ingested_reserved_memory: "1".to_owned(),
-            uncompressed_reserved_memory: "1".to_owned(),
-            compressed_reserved_memory: "1".to_owned(),
             transfer_batch_size: Some("1".to_owned()),
             segment_size_threshold: "1".to_owned(),
             optimize_target_file_size: "1".to_owned(),
@@ -781,24 +697,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_set_uncompressed_reserved_memory_in_bytes() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (storage_engine, configuration_manager) = create_components(&temp_dir).await;
 
-        // The default is 10% of the system's memory.
         assert_eq!(
             configuration_manager
                 .read()
                 .await
-                .uncompressed_reserved_memory_in_bytes(),
-            system::percentage_of_total_memory(10.0)
         );
 
         let new_value = 1024;
         configuration_manager
             .write()
             .await
-            .set_uncompressed_reserved_memory_in_bytes(new_value, storage_engine)
             .await
             .unwrap();
 
@@ -806,50 +716,11 @@ mod tests {
             configuration_manager
                 .read()
                 .await
-                .uncompressed_reserved_memory_in_bytes(),
             new_value
         );
 
         let configuration_from_file = configuration_from_file(&temp_dir).await;
         assert_eq!(
-            configuration_from_file.uncompressed_reserved_memory,
-            new_value.to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_set_compressed_reserved_memory_in_bytes() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let (storage_engine, configuration_manager) = create_components(&temp_dir).await;
-
-        // The default is 30% of the system's memory.
-        assert_eq!(
-            configuration_manager
-                .read()
-                .await
-                .compressed_reserved_memory_in_bytes(),
-            system::percentage_of_total_memory(30.0)
-        );
-
-        let new_value = 1024;
-        configuration_manager
-            .write()
-            .await
-            .set_compressed_reserved_memory_in_bytes(new_value, storage_engine)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            configuration_manager
-                .read()
-                .await
-                .compressed_reserved_memory_in_bytes(),
-            new_value
-        );
-
-        let configuration_from_file = configuration_from_file(&temp_dir).await;
-        assert_eq!(
-            configuration_from_file.compressed_reserved_memory,
             new_value.to_string()
         );
     }
