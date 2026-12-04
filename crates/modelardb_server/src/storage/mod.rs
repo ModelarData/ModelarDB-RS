@@ -131,25 +131,4 @@ impl StorageEngine {
             wal_mode,
         })
     }
-
-    /// Flush all the data the [`StorageEngine`] is currently storing in memory to disk. If all the
-    /// data is successfully flushed to disk, return [`Ok`], otherwise return
-    /// [`ModelarDbServerError`].
-    pub(super) async fn flush(&self) -> Result<()> {
-        self.channels.ingested_data_sender.send(Message::Flush)?;
-
-        // Wait until all the data in the storage engine has been flushed.
-        self.channels.result_receiver.recv()?
-    }
-
-    /// Transfer all the compressed data the [`StorageEngine`] is managing to the remote object store.
-    pub(super) async fn transfer(&mut self) -> Result<()> {
-        if let Some(data_transfer) = &*self.compressed_data_manager.data_transfer.read().await {
-            data_transfer.transfer_larger_than_threshold(0).await
-        } else {
-            Err(ModelarDbServerError::InvalidState(
-                "No remote object store available.".to_owned(),
-            ))
-        }
-    }
 }
