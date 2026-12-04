@@ -316,19 +316,15 @@ impl ConfigurationManager {
         self.transfer_batch_size_in_bytes
     }
 
-    /// Set the new value and update the transfer batch size in the storage engine. If the batch
-    /// size could not be updated or if the new configuration could not be saved to the
-    /// configuration file, return [`ModelarDbServerError`].
+    /// Set the new value and update the transfer batch size in `storage_engine`. If the batch size
+    /// could not be updated or if the new configuration could not be saved to the configuration
+    /// file, return [`ModelarDbServerError`].
     pub(crate) async fn set_transfer_batch_size_in_bytes(
         &mut self,
         new_transfer_batch_size_in_bytes: Option<u64>,
-        storage_engine: Arc<RwLock<StorageEngine>>,
+        storage_engine: &StorageEngine,
     ) -> Result<()> {
-        storage_engine
-            .write()
-            .await
-            .set_transfer_batch_size_in_bytes(new_transfer_batch_size_in_bytes)
-            .await?;
+        storage_engine.set_transfer_batch_size_in_bytes(new_transfer_batch_size_in_bytes)?;
 
         self.transfer_batch_size_in_bytes = new_transfer_batch_size_in_bytes;
 
@@ -345,13 +341,17 @@ impl ConfigurationManager {
         self.segment_size_threshold_in_bytes
     }
 
-    /// Set the new value and update the segment size threshold in the write-ahead log. If the
-    /// new configuration could not be saved to the configuration file, return
-    /// [`ModelarDbServerError`].
+    /// Set the new value and update the segment size threshold of the write-ahead log in
+    /// `storage_engine`. If the write-ahead log is disabled or the new configuration could not be
+    /// saved to the configuration file, return [`ModelarDbServerError`].
     pub(crate) async fn set_segment_size_threshold_in_bytes(
         &mut self,
         new_segment_size_threshold_in_bytes: u64,
+        storage_engine: &StorageEngine,
     ) -> Result<()> {
+        storage_engine
+            .set_segment_size_threshold_in_bytes(new_segment_size_threshold_in_bytes)
+            .await?;
 
         self.segment_size_threshold_in_bytes = new_segment_size_threshold_in_bytes;
 
@@ -373,7 +373,7 @@ impl ConfigurationManager {
     pub(crate) async fn set_optimize_target_file_size_in_bytes(
         &mut self,
         new_optimize_target_file_size_in_bytes: u64,
-        storage_engine: Arc<RwLock<StorageEngine>>,
+        storage_engine: &StorageEngine,
     ) -> Result<()> {
         if new_optimize_target_file_size_in_bytes == 0 {
             return Err(ModelarDbServerError::InvalidArgument(
@@ -382,10 +382,7 @@ impl ConfigurationManager {
         }
 
         storage_engine
-            .write()
-            .await
-            .set_optimize_target_file_size_in_bytes(new_optimize_target_file_size_in_bytes)
-            .await;
+            .set_optimize_target_file_size_in_bytes(new_optimize_target_file_size_in_bytes);
 
         self.optimize_target_file_size_in_bytes = new_optimize_target_file_size_in_bytes;
 
@@ -408,7 +405,7 @@ impl ConfigurationManager {
     pub(crate) async fn set_vacuum_retention_period_in_seconds(
         &mut self,
         new_vacuum_retention_period_in_seconds: u64,
-        storage_engine: Arc<RwLock<StorageEngine>>,
+        storage_engine: &StorageEngine,
     ) -> Result<()> {
         if new_vacuum_retention_period_in_seconds > MAX_RETENTION_PERIOD_IN_SECONDS {
             return Err(ModelarDbServerError::InvalidArgument(format!(
@@ -417,10 +414,7 @@ impl ConfigurationManager {
         }
 
         storage_engine
-            .write()
-            .await
-            .set_vacuum_retention_period_in_seconds(new_vacuum_retention_period_in_seconds)
-            .await;
+            .set_vacuum_retention_period_in_seconds(new_vacuum_retention_period_in_seconds);
 
         self.vacuum_retention_period_in_seconds = new_vacuum_retention_period_in_seconds;
 
