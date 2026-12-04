@@ -49,29 +49,7 @@ impl DataTransfer {
         Self {
             local_data_folder,
             remote_data_folder,
-
-    /// Increase the size of the table with `table_name` by `size_in_bytes`.
-    pub async fn increase_table_size(&self, table_name: &str, size_in_bytes: u64) -> Result<()> {
-        // entry() is not used as it would require the allocation of a new String for each lookup as
-        // it must be given as a K, while get_mut() accepts the key as a &K so one K can be used.
-        if !self.table_size_in_bytes.contains_key(table_name) {
-            self.table_size_in_bytes.insert(table_name.to_owned(), 0);
         }
-        *self.table_size_in_bytes.get_mut(table_name).unwrap() += size_in_bytes;
-
-        // If the combined size of the files is larger than the batch size, transfer the data to the
-        // remote object store.
-        if self.transfer_batch_size_in_bytes.is_some_and(|batch_size| {
-            self.table_size_in_bytes
-                .get(table_name)
-                .expect("table_name should have been added to table_size_in_bytes.")
-                .value()
-                >= &batch_size
-        }) {
-            self.transfer_data(table_name).await?;
-        }
-
-        Ok(())
     }
 
     /// Mark the table with `table_name` as dropped. This will prevent data related to the table
