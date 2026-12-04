@@ -61,16 +61,16 @@ impl DataStorageCompactor {
     }
 
     /// Compact the table with `table_name` if its files with the sizes in `file_sizes` that are
-    /// smaller than `optimize_target_file_size_in_bytes` reach it together. The target is given by
-    /// the caller, so the caller knows which target the table was checked with. Returns [`Ok`] if
-    /// the table did not need compacting or was compacted successfully, otherwise
+    /// smaller than `optimize_target_file_size_in_bytes` reach it together. Returns [`Ok`] if the
+    /// table did not need compacting or was compacted successfully, otherwise
     /// [`ModelarDbServerError`](crate::error::ModelarDbServerError).
     pub(super) async fn compact_table_if_needed(
         &self,
         table_name: &str,
         file_sizes: &[u64],
-        optimize_target_file_size_in_bytes: u64,
     ) -> Result<()> {
+        let optimize_target_file_size_in_bytes = self.optimize_target_file_size_in_bytes();
+
         let compactable_size_in_bytes: u64 = file_sizes
             .iter()
             .filter(|size_in_bytes| **size_in_bytes < optimize_target_file_size_in_bytes)
@@ -108,13 +108,15 @@ impl DataStorageCompactor {
     }
 
     /// Return the target size, in bytes, of the files produced when a table is optimized.
-    pub(super) fn optimize_target_file_size_in_bytes(&self) -> u64 {
+    fn optimize_target_file_size_in_bytes(&self) -> u64 {
         self.optimize_target_file_size_in_bytes
             .load(Ordering::Relaxed)
     }
 
     /// Set the target size, in bytes, of the files produced when a table is optimized to
-    /// `new_optimize_target_file_size_in_bytes`.
+    /// `new_optimize_target_file_size_in_bytes`. The periodic maintenance only checks a table for
+    /// compaction again once its version has changed, so the new target is used for a table the
+    /// next time data is written to it or its files are changed.
     pub(super) fn set_optimize_target_file_size_in_bytes(
         &self,
         new_optimize_target_file_size_in_bytes: u64,
@@ -161,12 +163,10 @@ mod tests {
 
         // A target that is equal to the total size of the files makes them compactable together.
         let initial_file_sizes = file_sizes(&compactor.local_data_folder).await;
+        compactor.set_optimize_target_file_size_in_bytes(initial_file_sizes.iter().sum());
+
         compactor
-            .compact_table_if_needed(
-                TABLE_NAME,
-                &initial_file_sizes,
-                initial_file_sizes.iter().sum(),
-            )
+            .compact_table_if_needed(TABLE_NAME, &initial_file_sizes)
             .await
             .unwrap();
 
@@ -181,7 +181,7 @@ mod tests {
 
         let file_sizes = file_sizes(&compactor.local_data_folder).await;
         compactor
-            .compact_table_if_needed(TABLE_NAME, &file_sizes, OPTIMIZE_TARGET_FILE_SIZE_IN_BYTES)
+            .compact_table_if_needed(TABLE_NAME, &file_sizes)
             .await
             .unwrap();
 
@@ -195,9 +195,11 @@ mod tests {
 
         // With a one-byte target, every file is already at or above the target, so none of them
         // are compactable.
+        compactor.set_optimize_target_file_size_in_bytes(1);
+
         let file_sizes = file_sizes(&compactor.local_data_folder).await;
         compactor
-            .compact_table_if_needed(TABLE_NAME, &file_sizes, 1)
+            .compact_table_if_needed(TABLE_NAME, &file_sizes)
             .await
             .unwrap();
 
