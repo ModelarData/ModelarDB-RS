@@ -153,13 +153,6 @@ pub struct ConfigurationManager {
     /// This is also the default value used when a VACUUM query is executed without an explicit
     /// retention period.
     vacuum_retention_period_in_seconds: u64,
-    /// Number of threads to allocate for converting multivariate time series to univariate
-    /// time series.
-    ingestion_threads: u8,
-    /// Number of threads to allocate for compressing univariate time series to segments.
-    compression_threads: u8,
-    /// Number of threads to allocate for writing segments to a local and/or remote data folder.
-    writer_threads: u8,
     /// Whether the write-ahead log is enabled. If enabled, data is logged before ingestion and the
     /// log is replayed on crash recovery.
     wal_enabled: bool,
@@ -224,22 +217,9 @@ impl ConfigurationManager {
             functions::parse_size_argument(&configuration_file.optimize_target_file_size, None)?;
         let vacuum_retention_period_in_seconds =
             functions::parse_time_argument(&configuration_file.vacuum_retention_period)?;
-        let ingestion_threads = 1;
-        let compression_threads = 1;
-        let writer_threads = 1;
         let wal_enabled = configuration_file.wal_enabled;
 
         // Validate the values are correct before creating the ConfigurationManager.
-        // TODO: Add support for running multiple threads per component. The individual
-        //       components in the storage engine have not been validated with multiple threads, e.g.,
-        //       UncompressedDataManager may have race conditions finishing buffers if multiple
-        //       different data points are added by multiple different clients in parallel.
-        if ingestion_threads != 1 || compression_threads != 1 || writer_threads != 1 {
-            return Err(ModelarDbServerError::InvalidState(
-                "Only one thread per component is currently supported.".to_owned(),
-            ));
-        };
-
         if optimize_target_file_size_in_bytes == 0 {
             return Err(ModelarDbServerError::InvalidState(
                 "Optimize target file size must be greater than zero.".to_owned(),
@@ -264,9 +244,6 @@ impl ConfigurationManager {
             segment_size_threshold_in_bytes,
             optimize_target_file_size_in_bytes,
             vacuum_retention_period_in_seconds,
-            ingestion_threads,
-            compression_threads,
-            writer_threads,
             wal_enabled,
         })
     }
@@ -349,7 +326,6 @@ impl ConfigurationManager {
             .await
     }
 
-    #[allow(dead_code)]
     pub(crate) fn segment_size_threshold_in_bytes(&self) -> u64 {
         self.segment_size_threshold_in_bytes
     }
@@ -440,16 +416,7 @@ impl ConfigurationManager {
             .save_to_toml(&self.local_data_folder)
             .await
     }
-    pub(crate) fn ingestion_threads(&self) -> u8 {
-        self.ingestion_threads
-    }
 
-    pub(crate) fn compression_threads(&self) -> u8 {
-        self.compression_threads
-    }
-
-    pub(crate) fn writer_threads(&self) -> u8 {
-        self.writer_threads
     }
 
     /// Encode the current configuration into a [`Configuration`](protocol::Configuration)
@@ -459,9 +426,6 @@ impl ConfigurationManager {
             ingested_reserved_memory_in_bytes: self.ingested_reserved_memory_in_bytes,
             transfer_batch_size_in_bytes: self.transfer_batch_size_in_bytes,
             segment_size_threshold_in_bytes: self.segment_size_threshold_in_bytes,
-            ingestion_threads: self.ingestion_threads as u32,
-            compression_threads: self.compression_threads as u32,
-            writer_threads: self.writer_threads as u32,
             wal_enabled: self.wal_enabled,
             optimize_target_file_size_in_bytes: self.optimize_target_file_size_in_bytes,
             vacuum_retention_period_in_seconds: self.vacuum_retention_period_in_seconds,
