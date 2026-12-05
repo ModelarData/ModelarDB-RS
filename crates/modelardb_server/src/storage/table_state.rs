@@ -14,7 +14,8 @@
  */
 
 //! Implementation of the state the [`StorageEngine`](super::StorageEngine) keeps for each table,
-//! including the buffer of ingested data that has not yet been flushed to the local data folder.
+//! including the buffer of ingested data that has not yet been flushed to the local data folder,
+//! and the map from the name of each table to its state.
 
 use std::collections::HashSet;
 use std::mem;
@@ -22,6 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use dashmap::DashMap;
 use datafusion::arrow::compute;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::utils::memory::get_record_batch_memory_size;
@@ -29,12 +31,64 @@ use datafusion::execution::memory_pool::MemoryReservation;
 use modelardb_types::types::TableMetadata;
 use tokio::sync::{Mutex, RwLock};
 
-use crate::error::Result;
+use crate::error::{Result, table_does_not_exist_error};
 
 /// The number of rows that small batches of ingested data are concatenated into, so many small
 /// inserts do not each keep their own arrays in memory. It is the default batch size of Apache
 /// DataFusion, `datafusion.execution.batch_size`.
 const PENDING_ROW_COUNT_THRESHOLD: usize = 8192;
+
+/// The [`TableState`] of each table, shared by the components of the
+/// [`StorageEngine`](super::StorageEngine). A [`TableState`] is only returned as a copy of its
+/// [`Arc`], so the map is never locked while a [`TableState`] is used, e.g., while one of its locks
+/// is awaited. Only [`Ingestion`](super::ingestion::Ingestion) adds tables, and only the
+/// [`StorageEngine`](super::StorageEngine) removes them.
+pub(super) struct TableStates {
+    /// Map from the name of each table to its [`TableState`].
+    table_states: DashMap<String, Arc<TableState>>,
+}
+
+impl TableStates {
+    /// Create a new [`TableStates`] without any tables.
+    pub(super) fn new() -> Self {
+        Self {
+            table_states: DashMap::new(),
+        }
+    }
+
+    /// Return `true` if a table with `table_name` exists, otherwise `false`.
+    pub(super) fn contains(&self, table_name: &str) -> bool {
+        self.table_states.contains_key(table_name)
+    }
+
+    /// Return the [`TableState`] of the table with `table_name`. If the table does not exist,
+    /// return [`ModelarDbServerError`](crate::error::ModelarDbServerError).
+    pub(super) fn get(&self, table_name: &str) -> Result<Arc<TableState>> {
+        self.table_states
+            .get(table_name)
+            .map(|table_state| table_state.clone())
+            .ok_or_else(|| table_does_not_exist_error(table_name))
+    }
+
+    /// Return the [`TableState`] of each table.
+    pub(super) fn all(&self) -> Vec<Arc<TableState>> {
+        self.table_states
+            .iter()
+            .map(|table_state| table_state.value().clone())
+            .collect()
+    }
+
+    /// Add `table_state` under the name of its table.
+    pub(super) fn insert(&self, table_state: TableState) {
+        let table_name = table_state.table_metadata.name.clone();
+        self.table_states.insert(table_name, Arc::new(table_state));
+    }
+
+    /// Remove the [`TableState`] of the table with `table_name` if it exists.
+    pub(super) fn remove(&self, table_name: &str) {
+        self.table_states.remove(table_name);
+    }
+}
 
 /// The state of a table in the [`StorageEngine`](super::StorageEngine). The locks must be taken in
 /// the order `maintenance` and then `buffer`, and the locks of two tables must never be held at
