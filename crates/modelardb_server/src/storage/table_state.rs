@@ -291,6 +291,53 @@ mod tests {
 
     const POOL_SIZE: usize = 1024 * 1024 * 1024;
 
+    // Tests for TableStates.
+    #[test]
+    fn test_insert_and_get_table_state() {
+        let table_states = TableStates::new();
+        let (_memory_pool, table_state) = create_table_state();
+
+        table_states.insert(table_state);
+
+        assert!(table_states.contains(table::TABLE_NAME));
+        assert_eq!(
+            table_states
+                .get(table::TABLE_NAME)
+                .unwrap()
+                .table_metadata
+                .name,
+            table::TABLE_NAME
+        );
+        assert_eq!(table_states.all().len(), 1);
+    }
+
+    #[test]
+    fn test_get_missing_table_state() {
+        let table_states = TableStates::new();
+
+        let result = table_states.get(table::TABLE_NAME);
+
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            format!(
+                "Invalid Argument Error: Table with name '{}' does not exist.",
+                table::TABLE_NAME
+            )
+        );
+    }
+
+    #[test]
+    fn test_remove_table_state() {
+        let table_states = TableStates::new();
+        let (_memory_pool, table_state) = create_table_state();
+        table_states.insert(table_state);
+
+        table_states.remove(table::TABLE_NAME);
+
+        assert!(!table_states.contains(table::TABLE_NAME));
+        assert!(table_states.all().is_empty());
+    }
+
     // Tests for TableState.
     #[test]
     fn test_mark_as_dropped() {
