@@ -357,6 +357,61 @@ mod tests {
             "Invalid State Error: Storage engine is not configured to transfer data."
         );
     }
+
+    // Tests for maintain_tables().
+    #[tokio::test]
+    async fn test_maintain_tables_compacts_table() {
+        let (_temp_dirs, maintenance) = create_maintenance(false).await;
+
+        write_files(&maintenance.local_data_folder, 3).await;
+        set_optimize_target_file_size_to_table_size(&maintenance).await;
+
+        maintenance.maintain_tables().await;
+
+        assert_eq!(file_count(&maintenance.local_data_folder).await, 1);
+    }
+
+    #[tokio::test]
+    async fn test_maintain_tables_checks_changed_table_for_compaction_again() {
+        let (_temp_dirs, maintenance) = create_maintenance(false).await;
+        let local_data_folder = &maintenance.local_data_folder;
+
+        write_files(local_data_folder, 3).await;
+
+        // The files are the same size, so a target of four files is only reached by a fourth file.
+        let (_version, file_sizes) = local_data_folder
+            .table_version_and_file_sizes(TABLE_NAME)
+            .await
+            .unwrap();
+        maintenance.set_optimize_target_file_size_in_bytes(file_sizes[0] * 4);
+
+        maintenance.maintain_tables().await;
+        assert_eq!(file_count(local_data_folder).await, 3);
+
+        // The table is checked again with the same target once it has changed.
+        write_files(local_data_folder, 1).await;
+        maintenance.maintain_tables().await;
+
+        assert_eq!(file_count(local_data_folder).await, 1);
+    }
+
+    #[tokio::test]
+    async fn test_maintain_tables_does_not_check_unchanged_table_for_compaction_again() {
+        let (_temp_dirs, maintenance) = create_maintenance(false).await;
+
+        write_files(&maintenance.local_data_folder, 3).await;
+
+        // The files are not compacted since they are smaller than the default target together.
+        maintenance.maintain_tables().await;
+        assert_eq!(file_count(&maintenance.local_data_folder).await, 3);
+
+        // The table is not checked again with a target its files reach together, since it has not
+        // changed since it was last checked.
+        set_optimize_target_file_size_to_table_size(&maintenance).await;
+        maintenance.maintain_tables().await;
+
+        assert_eq!(file_count(&maintenance.local_data_folder).await, 3);
+    }
     // Tests for set_transfer_batch_size_in_bytes().
     #[tokio::test]
     async fn test_set_transfer_batch_size_in_bytes_without_remote_data_folder() {
