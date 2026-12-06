@@ -25,8 +25,6 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::error;
 
-use crate::configuration::ConfigurationManager;
-use crate::data_folders::DataFolders;
 use crate::error::{ModelarDbServerError, Result, table_does_not_exist_error};
 use crate::storage::data_storage_compactor::DataStorageCompactor;
 use crate::storage::data_transfer::DataTransfer;
@@ -55,35 +53,33 @@ pub(super) struct Maintenance {
 }
 
 impl Maintenance {
-    /// Create a new [`Maintenance`] for the tables in `table_states` in the local data folder in
-    /// `data_folders` using the settings in `configuration_manager`, and start the periodic
-    /// maintenance. If `data_folders` has a remote data folder, data is transferred to it. The task
-    /// that runs the periodic maintenance only holds a [`Weak`] reference to the [`Maintenance`],
-    /// so it does not keep it alive.
+    /// Create a new [`Maintenance`] for the tables in `table_states` in `local_data_folder` and
+    /// start the periodic maintenance. The tables are compacted using
+    /// `optimize_target_file_size_in_bytes` and `vacuum_retention_period_in_seconds`. If
+    /// `maybe_remote_data_folder` is given, data is transferred to it using
+    /// `maybe_transfer_batch_size_in_bytes`. The task that runs the periodic maintenance only holds
+    /// a [`Weak`] reference to the [`Maintenance`], so it does not keep it alive.
     pub(super) fn new(
-        data_folders: &DataFolders,
+        local_data_folder: Arc<DataFolder>,
+        maybe_remote_data_folder: Option<Arc<DataFolder>>,
         table_states: Arc<TableStates>,
-        configuration_manager: &ConfigurationManager,
+        optimize_target_file_size_in_bytes: u64,
+        vacuum_retention_period_in_seconds: u64,
+        maybe_transfer_batch_size_in_bytes: Option<u64>,
     ) -> Arc<Self> {
-        let local_data_folder = data_folders.local_data_folder.clone();
-
         let data_storage_compactor = DataStorageCompactor::new(
             local_data_folder.clone(),
-            configuration_manager.optimize_target_file_size_in_bytes(),
-            configuration_manager.vacuum_retention_period_in_seconds(),
+            optimize_target_file_size_in_bytes,
+            vacuum_retention_period_in_seconds,
         );
 
-        let maybe_data_transfer =
-            data_folders
-                .maybe_remote_data_folder
-                .as_ref()
-                .map(|remote_data_folder| {
-                    DataTransfer::new(
-                        local_data_folder.clone(),
-                        remote_data_folder.clone(),
-                        configuration_manager.transfer_batch_size_in_bytes(),
-                    )
-                });
+        let maybe_data_transfer = maybe_remote_data_folder.map(|remote_data_folder| {
+            DataTransfer::new(
+                local_data_folder.clone(),
+                remote_data_folder,
+                maybe_transfer_batch_size_in_bytes,
+            )
+        });
 
         let cancellation_token = CancellationToken::new();
 
