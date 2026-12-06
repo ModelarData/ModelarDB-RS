@@ -307,6 +307,33 @@ mod tests {
         assert!(maintenance.cancellation_token.is_cancelled());
         assert!(maintenance.maybe_task.lock().unwrap().is_none());
     }
+
+    // Tests for optimize_table().
+    #[tokio::test]
+    async fn test_optimize_table() {
+        let (_temp_dirs, maintenance) = create_maintenance(false).await;
+
+        write_files(&maintenance.local_data_folder, 3).await;
+        assert_eq!(file_count(&maintenance.local_data_folder).await, 3);
+
+        maintenance.optimize_table(TABLE_NAME, None).await.unwrap();
+
+        assert_eq!(file_count(&maintenance.local_data_folder).await, 1);
+    }
+
+    #[tokio::test]
+    async fn test_optimize_missing_table() {
+        let (_temp_dirs, maintenance) = create_maintenance(false).await;
+
+        let result = maintenance.optimize_table(MISSING_TABLE_NAME, None).await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!(
+                "Invalid Argument Error: Table with name '{MISSING_TABLE_NAME}' does not exist."
+            )
+        );
+    }
     /// Create a [`Maintenance`] for a local data folder in the first [`TempDir`] that contains the
     /// table created by [`table::TABLE_SQL`]. If `with_remote_data_folder` is `true`, the second
     /// [`TempDir`] is used as the remote data folder and the table is also created in it. The
