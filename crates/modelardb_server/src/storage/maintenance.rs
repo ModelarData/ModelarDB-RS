@@ -357,6 +357,19 @@ mod tests {
             "Invalid State Error: Storage engine is not configured to transfer data."
         );
     }
+    // Tests for set_transfer_batch_size_in_bytes().
+    #[tokio::test]
+    async fn test_set_transfer_batch_size_in_bytes_without_remote_data_folder() {
+        let (_temp_dirs, maintenance) = create_maintenance(false).await;
+
+        let result = maintenance.set_transfer_batch_size_in_bytes(Some(1));
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Invalid State Error: Storage engine is not configured to transfer data."
+        );
+    }
+
     /// Create a [`Maintenance`] for a local data folder in the first [`TempDir`] that contains the
     /// table created by [`table::TABLE_SQL`]. If `with_remote_data_folder` is `true`, the second
     /// [`TempDir`] is used as the remote data folder and the table is also created in it. The
