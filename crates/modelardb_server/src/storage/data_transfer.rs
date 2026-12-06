@@ -233,7 +233,7 @@ mod tests {
         assert_eq!(remote_delta_table.version(), Some(0));
     }
 
-    // Tests for the settings.
+    // Test for set_transfer_batch_size_in_bytes().
     #[tokio::test]
     async fn test_set_transfer_batch_size_in_bytes() {
         let (_temp_dirs, data_transfer) = create_data_transfer_with_files(0).await;
