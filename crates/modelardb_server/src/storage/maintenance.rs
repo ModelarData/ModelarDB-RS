@@ -164,6 +164,69 @@ impl Maintenance {
 
         Ok(())
     }
+
+    /// Check each table in the local data folder for compaction and transfer as described in
+    /// [`Maintenance::maintain_table()`], until the periodic maintenance is stopped. Errors are
+    /// logged, and the table is maintained again the next time this is called.
+    async fn maintain_tables(&self) {
+        for table_state in self.table_states.all() {
+            if self.cancellation_token.is_cancelled() {
+                return;
+            }
+
+            if let Err(error) = self.maintain_table(&table_state).await {
+                error!(
+                    "Failed to maintain the table '{}' due to: {error}",
+                    table_state.table_metadata.name
+                );
+            }
+        }
+    }
+
+    /// Compact the table with `table_state` if its small files reach the optimize target size
+    /// together, and transfer its data to the remote data folder if its files reach the transfer
+    /// batch size together. The maintenance lock of the table is held while it is maintained. If
+    /// the table could not be compacted, the error is logged and the table is still transferred.
+    /// If the files of the table could not be read or the table could not be transferred, return
+    /// [`ModelarDbServerError`].
+    async fn maintain_table(&self, table_state: &TableState) -> Result<()> {
+        let mut last_compaction_check_version = table_state.maintenance.lock().await;
+
+        if table_state.is_dropped() {
+            return Ok(());
+        }
+
+        let table_name = &table_state.table_metadata.name;
+        let (version, file_sizes) = self
+            .local_data_folder
+            .table_version_and_file_sizes(table_name)
+            .await?;
+
+        // A table is only checked for compaction if it has changed, since compacting can leave
+        // small files that cannot be merged further, and they would otherwise be compacted every
+        // time.
+        if version != *last_compaction_check_version {
+            // The error is only logged, so a table that cannot be compacted is still transferred.
+            // The table is checked for compaction again the next time it is maintained.
+            match self
+                .data_storage_compactor
+                .compact_table_if_needed(table_name, &file_sizes)
+                .await
+            {
+                Ok(()) => *last_compaction_check_version = version,
+                Err(error) => error!("Failed to compact the table '{table_name}' due to: {error}"),
+            }
+        }
+
+        if let Some(data_transfer) = &self.maybe_data_transfer {
+            data_transfer
+                .transfer_table_if_needed(table_name, &file_sizes)
+                .await?;
+        }
+
+        Ok(())
+    }
+
     /// Return the [`DataTransfer`] if a remote data folder is given, otherwise return
     /// [`ModelarDbServerError`].
     fn data_transfer(&self) -> Result<&DataTransfer> {
