@@ -441,6 +441,24 @@ mod tests {
 
         assert_transferred(&temp_dirs, &maintenance).await;
     }
+
+    #[tokio::test]
+    async fn test_maintain_tables_stops_when_cancelled() {
+        let (_temp_dirs, maintenance) = create_maintenance(true).await;
+        maintenance
+            .set_transfer_batch_size_in_bytes(Some(1))
+            .unwrap();
+
+        write_files(&maintenance.local_data_folder, 3).await;
+        set_optimize_target_file_size_to_table_size(&maintenance).await;
+
+        maintenance.cancellation_token.cancel();
+        maintenance.maintain_tables().await;
+
+        // The table should not be compacted or transferred since the maintenance was cancelled.
+        assert_eq!(file_count(&maintenance.local_data_folder).await, 3);
+    }
+
     // Tests for set_transfer_batch_size_in_bytes().
     #[tokio::test]
     async fn test_set_transfer_batch_size_in_bytes_without_remote_data_folder() {
