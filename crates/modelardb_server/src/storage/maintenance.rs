@@ -104,6 +104,15 @@ impl Maintenance {
         })
     }
 
+    /// Return the [`DataTransfer`] if a remote data folder is given, otherwise return
+    /// [`ModelarDbServerError`].
+    fn data_transfer(&self) -> Result<&DataTransfer> {
+        self.maybe_data_transfer.as_ref().ok_or_else(|| {
+            ModelarDbServerError::InvalidState(
+                "Storage engine is not configured to transfer data.".to_owned(),
+            )
+        })
+    }
 /// Maintain the tables of `maintenance` every [`MAINTENANCE_INTERVAL`] until `cancellation_token`
 /// is cancelled or `maintenance` is dropped. A table that is being maintained when
 /// `cancellation_token` is cancelled is finished first.
