@@ -104,4 +104,23 @@ impl Maintenance {
         })
     }
 
+/// Maintain the tables of `maintenance` every [`MAINTENANCE_INTERVAL`] until `cancellation_token`
+/// is cancelled or `maintenance` is dropped. A table that is being maintained when
+/// `cancellation_token` is cancelled is finished first.
+async fn maintain_tables_periodically(
+    maintenance: Weak<Maintenance>,
+    cancellation_token: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            _ = cancellation_token.cancelled() => return,
+            _ = tokio::time::sleep(MAINTENANCE_INTERVAL) => {}
+        }
+
+        let Some(maintenance) = maintenance.upgrade() else {
+            return;
+        };
+
+        maintenance.maintain_tables().await;
+    }
 }
