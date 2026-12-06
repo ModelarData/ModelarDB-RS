@@ -412,6 +412,35 @@ mod tests {
 
         assert_eq!(file_count(&maintenance.local_data_folder).await, 3);
     }
+
+    #[tokio::test]
+    async fn test_maintain_tables_transfers_table() {
+        let (temp_dirs, maintenance) = create_maintenance(true).await;
+        maintenance
+            .set_transfer_batch_size_in_bytes(Some(1))
+            .unwrap();
+
+        write_files(&maintenance.local_data_folder, 1).await;
+        maintenance.maintain_tables().await;
+
+        assert_transferred(&temp_dirs, &maintenance).await;
+    }
+
+    #[tokio::test]
+    async fn test_maintain_tables_transfers_table_that_cannot_be_compacted() {
+        let (temp_dirs, maintenance) = create_maintenance(true).await;
+        maintenance
+            .set_transfer_batch_size_in_bytes(Some(1))
+            .unwrap();
+
+        write_files(&maintenance.local_data_folder, 1).await;
+
+        // Optimizing with a target of zero fails, so the table cannot be compacted.
+        maintenance.set_optimize_target_file_size_in_bytes(0);
+        maintenance.maintain_tables().await;
+
+        assert_transferred(&temp_dirs, &maintenance).await;
+    }
     // Tests for set_transfer_batch_size_in_bytes().
     #[tokio::test]
     async fn test_set_transfer_batch_size_in_bytes_without_remote_data_folder() {
