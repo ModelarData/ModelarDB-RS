@@ -334,6 +334,29 @@ mod tests {
             )
         );
     }
+
+    // Tests for transfer().
+    #[tokio::test]
+    async fn test_transfer() {
+        let (temp_dirs, maintenance) = create_maintenance(true).await;
+
+        write_files(&maintenance.local_data_folder, 1).await;
+        maintenance.transfer().await.unwrap();
+
+        assert_transferred(&temp_dirs, &maintenance).await;
+    }
+
+    #[tokio::test]
+    async fn test_transfer_without_remote_data_folder() {
+        let (_temp_dirs, maintenance) = create_maintenance(false).await;
+
+        let result = maintenance.transfer().await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Invalid State Error: Storage engine is not configured to transfer data."
+        );
+    }
     /// Create a [`Maintenance`] for a local data folder in the first [`TempDir`] that contains the
     /// table created by [`table::TABLE_SQL`]. If `with_remote_data_folder` is `true`, the second
     /// [`TempDir`] is used as the remote data folder and the table is also created in it. The
