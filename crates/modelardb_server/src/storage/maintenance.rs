@@ -113,6 +113,33 @@ impl Maintenance {
             )
         })
     }
+
+    /// Set the transfer batch size to `new_value`. The new value takes effect the next time the
+    /// periodic maintenance checks each table. If no remote data folder is given, return
+    /// [`ModelarDbServerError`].
+    pub(super) fn set_transfer_batch_size_in_bytes(&self, new_value: Option<u64>) -> Result<()> {
+        self.data_transfer()?
+            .set_transfer_batch_size_in_bytes(new_value);
+
+        Ok(())
+    }
+
+    /// Set the target file size used when automatically compacting a table to `new_value`. The new
+    /// value is used for a table the next time it is checked for compaction, which is once its
+    /// version has changed.
+    pub(super) fn set_optimize_target_file_size_in_bytes(&self, new_value: u64) {
+        self.data_storage_compactor
+            .set_optimize_target_file_size_in_bytes(new_value);
+    }
+
+    /// Set the retention period used when automatically vacuuming a table during compaction to
+    /// `new_value`. The new value is used the next time a table is compacted.
+    pub(super) fn set_vacuum_retention_period_in_seconds(&self, new_value: u64) {
+        self.data_storage_compactor
+            .set_vacuum_retention_period_in_seconds(new_value);
+    }
+}
+
 /// Maintain the tables of `maintenance` every [`MAINTENANCE_INTERVAL`] until `cancellation_token`
 /// is cancelled or `maintenance` is dropped. A table that is being maintained when
 /// `cancellation_token` is cancelled is finished first.
