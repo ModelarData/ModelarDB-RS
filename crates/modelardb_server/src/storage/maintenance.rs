@@ -296,6 +296,17 @@ mod tests {
     const ROW_COUNT: usize = 10;
 
     const MISSING_TABLE_NAME: &str = "missing_table";
+
+    // Tests for stop().
+    #[tokio::test]
+    async fn test_stop() {
+        let (_temp_dirs, maintenance) = create_maintenance(false).await;
+
+        maintenance.stop().await;
+
+        assert!(maintenance.cancellation_token.is_cancelled());
+        assert!(maintenance.maybe_task.lock().unwrap().is_none());
+    }
     /// Create a [`Maintenance`] for a local data folder in the first [`TempDir`] that contains the
     /// table created by [`table::TABLE_SQL`]. If `with_remote_data_folder` is `true`, the second
     /// [`TempDir`] is used as the remote data folder and the table is also created in it. The
