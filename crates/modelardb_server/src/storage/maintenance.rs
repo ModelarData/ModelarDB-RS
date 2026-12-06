@@ -53,3 +53,55 @@ pub(super) struct Maintenance {
     /// The task that runs the periodic maintenance, until [`Maintenance::stop()`] is called.
     maybe_task: Mutex<Option<JoinHandle<()>>>,
 }
+
+impl Maintenance {
+    /// Create a new [`Maintenance`] for the tables in `table_states` in the local data folder in
+    /// `data_folders` using the settings in `configuration_manager`, and start the periodic
+    /// maintenance. If `data_folders` has a remote data folder, data is transferred to it. The task
+    /// that runs the periodic maintenance only holds a [`Weak`] reference to the [`Maintenance`],
+    /// so it does not keep it alive.
+    pub(super) fn new(
+        data_folders: &DataFolders,
+        table_states: Arc<TableStates>,
+        configuration_manager: &ConfigurationManager,
+    ) -> Arc<Self> {
+        let local_data_folder = data_folders.local_data_folder.clone();
+
+        let data_storage_compactor = DataStorageCompactor::new(
+            local_data_folder.clone(),
+            configuration_manager.optimize_target_file_size_in_bytes(),
+            configuration_manager.vacuum_retention_period_in_seconds(),
+        );
+
+        let maybe_data_transfer =
+            data_folders
+                .maybe_remote_data_folder
+                .as_ref()
+                .map(|remote_data_folder| {
+                    DataTransfer::new(
+                        local_data_folder.clone(),
+                        remote_data_folder.clone(),
+                        configuration_manager.transfer_batch_size_in_bytes(),
+                    )
+                });
+
+        let cancellation_token = CancellationToken::new();
+
+        Arc::new_cyclic(|weak_maintenance| {
+            let task = tokio::spawn(maintain_tables_periodically(
+                weak_maintenance.clone(),
+                cancellation_token.clone(),
+            ));
+
+            Self {
+                local_data_folder,
+                table_states,
+                data_storage_compactor,
+                maybe_data_transfer,
+                cancellation_token,
+                maybe_task: Mutex::new(Some(task)),
+            }
+        })
+    }
+
+}
