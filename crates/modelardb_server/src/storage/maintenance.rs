@@ -145,6 +145,25 @@ impl Maintenance {
 
         Ok(())
     }
+
+    /// Transfer the data of all tables in the local data folder to the remote data folder. Data in
+    /// memory is not flushed first. If no remote data folder is given or the data could not be
+    /// transferred, return [`ModelarDbServerError`].
+    pub(super) async fn transfer(&self) -> Result<()> {
+        let data_transfer = self.data_transfer()?;
+
+        for table_state in self.table_states.all() {
+            let _maintenance = table_state.maintenance.lock().await;
+
+            if !table_state.is_dropped() {
+                data_transfer
+                    .transfer_table(&table_state.table_metadata.name)
+                    .await?;
+            }
+        }
+
+        Ok(())
+    }
     /// Return the [`DataTransfer`] if a remote data folder is given, otherwise return
     /// [`ModelarDbServerError`].
     fn data_transfer(&self) -> Result<&DataTransfer> {
