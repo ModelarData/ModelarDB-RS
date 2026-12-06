@@ -104,6 +104,24 @@ impl Maintenance {
         })
     }
 
+    /// Stop the periodic maintenance. A table that is being maintained when this is called is
+    /// finished first, so a transfer is never stopped between writing to the remote data folder and
+    /// removing the files from the local data folder.
+    pub(super) async fn stop(&self) {
+        self.cancellation_token.cancel();
+
+        let maybe_task = self
+            .maybe_task
+            .lock()
+            .expect("Mutex should not be poisoned.")
+            .take();
+
+        if let Some(task) = maybe_task
+            && let Err(error) = task.await
+        {
+            error!("The periodic maintenance stopped due to: {error}");
+        }
+    }
     /// Return the [`DataTransfer`] if a remote data folder is given, otherwise return
     /// [`ModelarDbServerError`].
     fn data_transfer(&self) -> Result<&DataTransfer> {
