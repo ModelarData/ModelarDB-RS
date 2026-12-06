@@ -122,6 +122,29 @@ impl Maintenance {
             error!("The periodic maintenance stopped due to: {error}");
         }
     }
+
+    /// Optimize the table with `table_name` in the local data folder by merging its small files
+    /// into fewer larger files of approximately `maybe_target_size_in_bytes` bytes. If a target
+    /// size is not given, a default target size of 64 MiB is used. If the target size is zero, the
+    /// table does not exist, or it could not be optimized, return [`ModelarDbServerError`].
+    pub(super) async fn optimize_table(
+        &self,
+        table_name: &str,
+        maybe_target_size_in_bytes: Option<u64>,
+    ) -> Result<()> {
+        let table_state = self.table_states.get(table_name)?;
+        let _maintenance = table_state.maintenance.lock().await;
+
+        if table_state.is_dropped() {
+            return Err(table_does_not_exist_error(table_name));
+        }
+
+        self.local_data_folder
+            .optimize_table(table_name, maybe_target_size_in_bytes)
+            .await?;
+
+        Ok(())
+    }
     /// Return the [`DataTransfer`] if a remote data folder is given, otherwise return
     /// [`ModelarDbServerError`].
     fn data_transfer(&self) -> Result<&DataTransfer> {
