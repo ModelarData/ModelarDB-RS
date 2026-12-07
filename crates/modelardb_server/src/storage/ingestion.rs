@@ -110,6 +110,75 @@ impl Ingestion {
         Ok(())
     }
 
+    /// Ingest `record_batch` into the table with `table_name`. `record_batch` must have the stored
+    /// schema of the table. The error bounds of the table are applied to the data, `record_batch`
+    /// is appended to the write-ahead log if it is enabled, and the data is buffered until the
+    /// table's buffer is flushed. If the table does not exist, `record_batch` has another schema,
+    /// `record_batch` is larger than the memory reserved for ingested data, the error bounds could
+    /// not be applied, the data could not be logged, or a buffer could not be flushed to free
+    /// memory, return [`ModelarDbServerError`].
+    pub(super) async fn ingest(&self, table_name: &str, record_batch: RecordBatch) -> Result<()> {
+        let table_state = self.table_states.get(table_name)?;
+        self.ingest_into_table(&table_state, record_batch, None)
+            .await
+    }
+
+    /// Ingest `record_batch` into the table with `table_state` as described in
+    /// [`Ingestion::ingest()`]. If `maybe_replayed_batch_id` is [`Some`], `record_batch` is being
+    /// replayed from the write-ahead log with that batch id, so it is not appended to the
+    /// write-ahead log again.
+    async fn ingest_into_table(
+        &self,
+        table_state: &TableState,
+        record_batch: RecordBatch,
+        maybe_replayed_batch_id: Option<u64>,
+    ) -> Result<()> {
+        let table_metadata = &table_state.table_metadata;
+        let table_name = &table_metadata.name;
+
+        if *record_batch.schema() != *table_metadata.stored_schema {
+            return Err(ModelarDbServerError::InvalidArgument(format!(
+                "The data does not match the schema of the table '{table_name}'."
+            )));
+        }
+
+        // The error bounds are applied before the data is logged, so data they cannot be applied to
+        // is never logged and replayed. The write-ahead log stores the data without them since the
+        // error bounds are applied again when the data is replayed.
+        let bounded_record_batch =
+            modelardb_compression::apply_error_bounds(table_metadata, record_batch.clone())?;
+        let memory_size = get_record_batch_memory_size(&bounded_record_batch);
+
+        let mut buffer = self.reserve_memory(table_state, memory_size).await?;
+
+        let maybe_batch_id = if maybe_replayed_batch_id.is_some() {
+            maybe_replayed_batch_id
+        } else {
+            match self
+                .append_to_write_ahead_log(table_name, &record_batch)
+                .await
+            {
+                Ok(maybe_batch_id) => maybe_batch_id,
+                Err(error) => {
+                    buffer.free_reserved_memory(memory_size);
+                    return Err(error);
+                }
+            }
+        };
+
+        buffer.append(bounded_record_batch, memory_size, maybe_batch_id)?;
+
+        if buffer.memory_size() as u64 >= self.buffer_size_threshold_in_bytes() {
+            // The error is only logged since the data has been ingested. It stays in the buffer and
+            // is flushed the next time the buffer is flushed.
+            if let Err(error) = self.flush_table_buffer(table_name, &mut buffer).await {
+                error!("Failed to flush the buffer of the table '{table_name}' due to: {error}");
+            }
+        }
+
+        Ok(())
+    }
+
     /// Reserve `memory_size` bytes for data that will be appended to the buffer of the table with
     /// `table_state` and return the buffer locked for writing. If there is not enough memory, the
     /// buffer appended to the longest time ago is flushed until there is. The buffer is not locked
