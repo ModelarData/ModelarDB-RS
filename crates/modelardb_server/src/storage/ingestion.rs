@@ -448,3 +448,127 @@ fn memory_reservation(
     let memory_pool: Arc<dyn MemoryPool> = memory_pool.clone();
     MemoryConsumer::new(table_name).register(&memory_pool)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use datafusion::arrow::compute;
+    use modelardb_test::table::{self, TABLE_NAME};
+    use tempfile::TempDir;
+
+    /// Number of rows in the batches ingested by [`ingest_record_batch()`].
+    const ROW_COUNT: usize = 10;
+
+    const SECOND_TABLE_NAME: &str = "second_test_table";
+    /// Create an [`Ingestion`] as described in [`open_ingestion()`] for a local data folder in a
+    /// [`TempDir`] that contains the table created by [`table::TABLE_SQL`].
+    async fn create_ingestion_with_table() -> (TempDir, Ingestion) {
+        let (temp_dir, ingestion) = create_ingestion().await;
+        create_table(&ingestion, table::table_metadata()).await;
+
+        (temp_dir, ingestion)
+    }
+
+    /// Create an [`Ingestion`] as described in [`open_ingestion()`] for an empty local data folder
+    /// in a [`TempDir`].
+    async fn create_ingestion() -> (TempDir, Ingestion) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let ingestion = open_ingestion(&temp_dir).await;
+
+        (temp_dir, ingestion)
+    }
+
+    /// Open an [`Ingestion`] with the write-ahead log enabled for the local data folder in
+    /// `temp_dir`. The reserved memory and the buffer size threshold are 64 MiB, so the data
+    /// ingested by the tests is only flushed on request unless they are changed.
+    async fn open_ingestion(temp_dir: &TempDir) -> Ingestion {
+        let local_data_folder = Arc::new(DataFolder::open_local(temp_dir.path()).await.unwrap());
+
+        let write_ahead_log = WriteAheadLog::try_new(&local_data_folder, 64 * 1024 * 1024)
+            .await
+            .unwrap();
+
+        Ingestion::try_new(
+            local_data_folder,
+            Arc::new(TableStates::new()),
+            Some(write_ahead_log),
+            64 * 1024 * 1024,
+            64 * 1024 * 1024,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Create the table with `table_metadata` in the local data folder of `ingestion` and in
+    /// `ingestion`.
+    async fn create_table(ingestion: &Ingestion, table_metadata: TableMetadata) {
+        ingestion
+            .local_data_folder
+            .create_table(&table_metadata)
+            .await
+            .unwrap();
+
+        ingestion
+            .create_table(Arc::new(table_metadata))
+            .await
+            .unwrap();
+    }
+
+    /// Return the metadata of a table named [`SECOND_TABLE_NAME`] with the same columns as the
+    /// table created by [`table::TABLE_SQL`].
+    fn second_table_metadata() -> TableMetadata {
+        let table_metadata = table::table_metadata();
+
+        TableMetadata::try_new(
+            SECOND_TABLE_NAME.to_owned(),
+            table_metadata.query_schema,
+            table_metadata.column_metadata,
+        )
+        .unwrap()
+    }
+
+    /// Ingest a batch with [`ROW_COUNT`] rows into the table created by [`table::TABLE_SQL`].
+    async fn ingest_record_batch(ingestion: &Ingestion) {
+        ingestion
+            .ingest(TABLE_NAME, table::table_record_batch(ROW_COUNT))
+            .await
+            .unwrap();
+    }
+
+    /// Return the batch ingested by [`ingest_record_batch()`] with the error bounds of the table
+    /// created by [`table::TABLE_SQL`] applied to it.
+    fn bounded_record_batch() -> RecordBatch {
+        modelardb_compression::apply_error_bounds(
+            &table::table_metadata(),
+            table::table_record_batch(ROW_COUNT),
+        )
+        .unwrap()
+    }
+
+    /// Return the data in the table with `table_name` in the local data folder of `ingestion` as
+    /// one batch, or [`None`] if the table is empty.
+    async fn read_record_batch(ingestion: &Ingestion, table_name: &str) -> Option<RecordBatch> {
+        let (record_batches, _file_paths) = ingestion
+            .local_data_folder
+            .read_record_batches_and_file_paths(table_name)
+            .await
+            .unwrap();
+
+        let first_record_batch = record_batches.first()?;
+        Some(compute::concat_batches(&first_record_batch.schema(), &record_batches).unwrap())
+    }
+
+    /// Return the batches in the write-ahead log of `ingestion` that have not been persisted for
+    /// the table created by [`table::TABLE_SQL`].
+    async fn unpersisted_batches(ingestion: &Ingestion) -> Vec<(u64, RecordBatch)> {
+        ingestion
+            .maybe_write_ahead_log
+            .as_ref()
+            .unwrap()
+            .read()
+            .await
+            .unpersisted_batches_in_table_log(TABLE_NAME)
+            .unwrap()
+    }
+}
