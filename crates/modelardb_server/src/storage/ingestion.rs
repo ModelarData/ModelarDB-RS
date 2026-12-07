@@ -706,6 +706,38 @@ mod tests {
         assert!(unpersisted_batches(&ingestion).await.is_empty());
         assert_eq!(ingestion.ingested_used_memory_in_bytes(), 0);
     }
+
+    // Tests for drop_unflushed_data().
+    #[tokio::test]
+    async fn test_drop_unflushed_data() {
+        let (_temp_dir, ingestion) = create_ingestion_with_table().await;
+        let table_state = ingestion.table_states.get(TABLE_NAME).unwrap();
+
+        ingest_record_batch(&ingestion).await;
+
+        let mut buffer = table_state.buffer.write().await;
+        ingestion
+            .drop_unflushed_data(TABLE_NAME, &mut buffer)
+            .await
+            .unwrap();
+
+        assert!(buffer.is_empty());
+        assert_eq!(ingestion.ingested_used_memory_in_bytes(), 0);
+
+        // The log of the table should be removed from the write-ahead log.
+        let result = ingestion
+            .maybe_write_ahead_log
+            .as_ref()
+            .unwrap()
+            .read()
+            .await
+            .unpersisted_batches_in_table_log(TABLE_NAME);
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("Invalid State Error: Table log for table '{TABLE_NAME}' does not exist.")
+        );
+    }
     /// Create an [`Ingestion`] as described in [`open_ingestion()`] for a local data folder in a
     /// [`TempDir`] that contains the table created by [`table::TABLE_SQL`].
     async fn create_ingestion_with_table() -> (TempDir, Ingestion) {
