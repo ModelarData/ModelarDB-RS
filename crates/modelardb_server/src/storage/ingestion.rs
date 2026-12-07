@@ -142,6 +142,37 @@ impl Ingestion {
 
         Ok(())
     }
+
+    /// Flush the buffer that was appended to the longest time ago. The buffers are locked one at a
+    /// time while the buffer to flush is found. Returns `true` if a buffer was flushed and `false`
+    /// if all buffers are empty. If the buffer could not be flushed, return
+    /// [`ModelarDbServerError`].
+    async fn flush_least_recently_appended_buffer(&self) -> Result<bool> {
+        let mut maybe_least_recently_appended: Option<(Instant, Arc<TableState>)> = None;
+
+        for table_state in self.table_states.all() {
+            let maybe_last_append = table_state.buffer.read().await.maybe_last_append();
+
+            if let Some(last_append) = maybe_last_append
+                && maybe_least_recently_appended
+                    .as_ref()
+                    .is_none_or(|(least_recent_append, _)| last_append < *least_recent_append)
+            {
+                maybe_least_recently_appended = Some((last_append, table_state));
+            }
+        }
+
+        if let Some((_last_append, table_state)) = maybe_least_recently_appended {
+            let mut buffer = table_state.buffer.write().await;
+            self.flush_table_buffer(&table_state.table_metadata.name, &mut buffer)
+                .await?;
+
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Write the data in `buffer` of the table with `table_name` to the local data folder in a
     /// single commit, clear the buffer, and mark its batches as persisted in the write-ahead log if
     /// it is enabled. If the data could not be written, the buffer is not changed and
