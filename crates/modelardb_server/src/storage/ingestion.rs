@@ -131,6 +131,17 @@ impl Ingestion {
         }
     }
 
+    /// Flush the buffers of all tables to the local data folder. If a buffer could not be flushed,
+    /// return [`ModelarDbServerError`].
+    pub(super) async fn flush(&self) -> Result<()> {
+        for table_state in self.table_states.all() {
+            let mut buffer = table_state.buffer.write().await;
+            self.flush_table_buffer(&table_state.table_metadata.name, &mut buffer)
+                .await?;
+        }
+
+        Ok(())
+    }
     /// Write the data in `buffer` of the table with `table_name` to the local data folder in a
     /// single commit, clear the buffer, and mark its batches as persisted in the write-ahead log if
     /// it is enabled. If the data could not be written, the buffer is not changed and
