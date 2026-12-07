@@ -486,6 +486,154 @@ mod tests {
             format!("Invalid Argument Error: Table with name '{TABLE_NAME}' already exists.")
         );
     }
+
+    // Tests for ingest().
+    #[tokio::test]
+    async fn test_ingest_buffers_data_until_flush() {
+        let (_temp_dir, ingestion) = create_ingestion_with_table().await;
+
+        ingest_record_batch(&ingestion).await;
+
+        // The data should be in the buffer and the write-ahead log, but not in the Delta Lake.
+        assert!(read_record_batch(&ingestion, TABLE_NAME).await.is_none());
+        assert_eq!(unpersisted_batches(&ingestion).await.len(), 1);
+        assert!(ingestion.ingested_used_memory_in_bytes() > 0);
+
+        ingestion.flush().await.unwrap();
+
+        // The data should be in the Delta Lake and no longer in the buffer or the write-ahead log.
+        assert_eq!(
+            read_record_batch(&ingestion, TABLE_NAME).await.unwrap(),
+            bounded_record_batch()
+        );
+        assert!(unpersisted_batches(&ingestion).await.is_empty());
+        assert_eq!(ingestion.ingested_used_memory_in_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_ingest_into_missing_table() {
+        let (_temp_dir, ingestion) = create_ingestion().await;
+
+        let result = ingestion
+            .ingest(TABLE_NAME, table::table_record_batch(ROW_COUNT))
+            .await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("Invalid Argument Error: Table with name '{TABLE_NAME}' does not exist.")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ingest_into_dropped_table() {
+        let (_temp_dir, ingestion) = create_ingestion_with_table().await;
+        let table_state = ingestion.table_states.get(TABLE_NAME).unwrap();
+
+        // The table is marked as dropped with both locks held, like StorageEngine::drop_table().
+        {
+            let _maintenance = table_state.maintenance.lock().await;
+            let _buffer = table_state.buffer.write().await;
+            table_state.mark_as_dropped();
+        }
+
+        // Data waiting to be ingested into the table when it was dropped is rejected.
+        let result = ingestion
+            .ingest_into_table(&table_state, table::table_record_batch(ROW_COUNT), None)
+            .await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("Invalid Argument Error: Table with name '{TABLE_NAME}' does not exist.")
+        );
+        assert!(unpersisted_batches(&ingestion).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_ingest_data_with_invalid_schema() {
+        let (_temp_dir, ingestion) = create_ingestion_with_table().await;
+
+        let record_batch = table::table_record_batch(ROW_COUNT)
+            .project(&[0, 2])
+            .unwrap();
+        let result = ingestion.ingest(TABLE_NAME, record_batch).await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!(
+                "Invalid Argument Error: The data does not match the schema of the table \
+                 '{TABLE_NAME}'."
+            )
+        );
+        assert!(unpersisted_batches(&ingestion).await.is_empty());
+        assert_eq!(ingestion.ingested_used_memory_in_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_ingest_flushes_buffer_at_buffer_size_threshold() {
+        let (_temp_dir, ingestion) = create_ingestion_with_table().await;
+        ingestion.set_buffer_size_threshold_in_bytes(1);
+
+        ingest_record_batch(&ingestion).await;
+
+        // The data should be flushed as soon as it is ingested.
+        assert_eq!(
+            read_record_batch(&ingestion, TABLE_NAME).await.unwrap(),
+            bounded_record_batch()
+        );
+        assert!(unpersisted_batches(&ingestion).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_ingest_flushes_least_recently_appended_buffer_when_memory_is_full() {
+        let (_temp_dir, ingestion) = create_ingestion_with_table().await;
+        create_table(&ingestion, second_table_metadata()).await;
+
+        // Only one batch fits in memory, so ingesting into the second table must flush the first.
+        let memory_size = get_record_batch_memory_size(&bounded_record_batch());
+        ingestion.set_ingested_reserved_memory_in_bytes(memory_size as u64);
+
+        ingest_record_batch(&ingestion).await;
+        assert!(read_record_batch(&ingestion, TABLE_NAME).await.is_none());
+
+        ingestion
+            .ingest(SECOND_TABLE_NAME, table::table_record_batch(ROW_COUNT))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            read_record_batch(&ingestion, TABLE_NAME).await.unwrap(),
+            bounded_record_batch()
+        );
+        assert!(
+            read_record_batch(&ingestion, SECOND_TABLE_NAME)
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            ingestion.ingested_used_memory_in_bytes(),
+            memory_size as u64
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ingest_data_larger_than_reserved_memory() {
+        let (_temp_dir, ingestion) = create_ingestion_with_table().await;
+        ingestion.set_ingested_reserved_memory_in_bytes(1);
+
+        let result = ingestion
+            .ingest(TABLE_NAME, table::table_record_batch(ROW_COUNT))
+            .await;
+
+        let memory_size = get_record_batch_memory_size(&bounded_record_batch());
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!(
+                "Invalid Argument Error: The data uses {memory_size} bytes, but only 1 bytes are \
+                 reserved for ingested data."
+            )
+        );
+        assert!(unpersisted_batches(&ingestion).await.is_empty());
+    }
     /// Create an [`Ingestion`] as described in [`open_ingestion()`] for a local data folder in a
     /// [`TempDir`] that contains the table created by [`table::TABLE_SQL`].
     async fn create_ingestion_with_table() -> (TempDir, Ingestion) {
