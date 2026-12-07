@@ -60,49 +60,55 @@ pub struct StorageEngine {
 }
 
 impl StorageEngine {
-    /// Return [`StorageEngine`] that writes ingested data to `local_data_folder` and optionally
-    /// transfers compressed data to `remote_data_folder` if it is given. Returns
-    /// [`ModelarDbServerError`] if `remote_data_folder` is given but [`DataTransfer`] cannot not be
-    /// created.
-    pub(super) async fn try_new(
-        data_folders: DataFolders,
-        wal_mode: WalMode,
-        configuration_manager: &Arc<RwLock<ConfigurationManager>>,
-    ) -> Result<Self> {
-        // Create a shared memory pool.
-        let configuration_manager = configuration_manager.read().await;
-        let memory_pool = Arc::new(MemoryPool::new(
-            configuration_manager.ingested_reserved_memory_in_bytes(),
-        ));
+    /// Return a [`StorageEngine`] for the tables in the local data folder in `data_folders` using
+    /// the settings in `configuration_manager`. If `data_folders` has a remote data folder, data is
+    /// transferred to it. The periodic maintenance is started before the [`StorageEngine`] is
+    /// returned. If the write-ahead log could not be created or the metadata of the tables could
+    /// not be read, return [`ModelarDbServerError`](crate::error::ModelarDbServerError).
+    pub(crate) async fn try_new(
+        data_folders: &DataFolders,
+        configuration_manager: &ConfigurationManager,
+    ) -> Result<Arc<Self>> {
+        let local_data_folder = data_folders.local_data_folder.clone();
+        let table_states = Arc::new(TableStates::new());
 
-        // Create threads and shared channels.
-        let channels = Arc::new(Channels::new());
-
-        // Create the uncompressed data manager.
-        let uncompressed_data_manager = Arc::new(
-            UncompressedDataManager::try_new(
-                data_folders.local_data_folder.clone(),
-                memory_pool.clone(),
-                channels.clone(),
+        let maybe_write_ahead_log = if configuration_manager.wal_enabled() {
+            let write_ahead_log = WriteAheadLog::try_new(
+                &local_data_folder,
+                configuration_manager.segment_size_threshold_in_bytes(),
             )
-            .await?,
-        );
+            .await?;
 
-        // Create the compressed data manager.
-        let data_storage_compactor = DataStorageCompactor::try_new(
-            data_folders.local_data_folder.clone(),
-            configuration_manager.optimize_target_file_size_in_bytes(),
-            configuration_manager.vacuum_retention_period_in_seconds(),
+            Some(write_ahead_log)
+        } else {
+            None
+        };
+
+        let ingestion = Ingestion::try_new(
+            local_data_folder.clone(),
+            table_states.clone(),
+            maybe_write_ahead_log,
+            configuration_manager.ingested_reserved_memory_in_bytes(),
+            configuration_manager.buffer_size_threshold_in_bytes(),
         )
         .await?;
 
-        let data_transfer = if let Some(remote_data_folder) = data_folders.maybe_remote_data_folder
-        {
-            let data_transfer = DataTransfer::try_new(
-                data_folders.local_data_folder.clone(),
-                remote_data_folder,
-                configuration_manager.transfer_batch_size_in_bytes(),
-            )
+        let maintenance = Maintenance::new(
+            local_data_folder.clone(),
+            data_folders.maybe_remote_data_folder.clone(),
+            table_states.clone(),
+            configuration_manager.optimize_target_file_size_in_bytes(),
+            configuration_manager.vacuum_retention_period_in_seconds(),
+            configuration_manager.transfer_batch_size_in_bytes(),
+        );
+
+        Ok(Arc::new(Self {
+            local_data_folder,
+            table_states,
+            ingestion,
+            maintenance,
+        }))
+    }
             .await?;
 
             Some(data_transfer)
