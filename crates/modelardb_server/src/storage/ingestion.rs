@@ -634,6 +634,59 @@ mod tests {
         );
         assert!(unpersisted_batches(&ingestion).await.is_empty());
     }
+
+    // Tests for replay_write_ahead_log().
+    #[tokio::test]
+    async fn test_replay_write_ahead_log() {
+        let (temp_dir, ingestion) = create_ingestion_with_table().await;
+
+        // The data is not flushed before the ingestion is dropped, so it is only in the write-ahead
+        // log.
+        ingest_record_batch(&ingestion).await;
+        drop(ingestion);
+
+        let ingestion = open_ingestion(&temp_dir).await;
+        assert!(read_record_batch(&ingestion, TABLE_NAME).await.is_none());
+        assert_eq!(unpersisted_batches(&ingestion).await.len(), 1);
+
+        ingestion.replay_write_ahead_log().await.unwrap();
+        ingestion.flush().await.unwrap();
+
+        // The error bounds should be applied to the replayed data exactly once.
+        assert_eq!(
+            read_record_batch(&ingestion, TABLE_NAME).await.unwrap(),
+            bounded_record_batch()
+        );
+        assert!(unpersisted_batches(&ingestion).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_replay_write_ahead_log_without_unpersisted_batches() {
+        let (temp_dir, ingestion) = create_ingestion_with_table().await;
+
+        ingest_record_batch(&ingestion).await;
+        ingestion.flush().await.unwrap();
+        drop(ingestion);
+
+        let ingestion = open_ingestion(&temp_dir).await;
+        assert_eq!(
+            read_record_batch(&ingestion, TABLE_NAME).await.unwrap(),
+            bounded_record_batch()
+        );
+        assert!(unpersisted_batches(&ingestion).await.is_empty());
+
+        ingestion.replay_write_ahead_log().await.unwrap();
+        ingestion.flush().await.unwrap();
+
+        // The data that was already flushed should not be replayed.
+        let (_version, file_sizes) = ingestion
+            .local_data_folder
+            .table_version_and_file_sizes(TABLE_NAME)
+            .await
+            .unwrap();
+
+        assert_eq!(file_sizes.len(), 1);
+    }
     /// Create an [`Ingestion`] as described in [`open_ingestion()`] for a local data folder in a
     /// [`TempDir`] that contains the table created by [`table::TABLE_SQL`].
     async fn create_ingestion_with_table() -> (TempDir, Ingestion) {
