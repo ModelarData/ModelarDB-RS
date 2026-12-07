@@ -738,6 +738,26 @@ mod tests {
             format!("Invalid State Error: Table log for table '{TABLE_NAME}' does not exist.")
         );
     }
+
+    // Tests for the settings.
+    #[tokio::test]
+    async fn test_set_ingested_reserved_memory_in_bytes() {
+        let (_temp_dir, ingestion) = create_ingestion().await;
+
+        ingestion.set_ingested_reserved_memory_in_bytes(1);
+
+        assert_eq!(ingestion.memory_pool.pool_size(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_set_buffer_size_threshold_in_bytes() {
+        let (_temp_dir, ingestion) = create_ingestion().await;
+
+        ingestion.set_buffer_size_threshold_in_bytes(1);
+
+        assert_eq!(ingestion.buffer_size_threshold_in_bytes(), 1);
+    }
+
     /// Create an [`Ingestion`] as described in [`open_ingestion()`] for a local data folder in a
     /// [`TempDir`] that contains the table created by [`table::TABLE_SQL`].
     async fn create_ingestion_with_table() -> (TempDir, Ingestion) {
