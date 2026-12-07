@@ -109,6 +109,28 @@ impl Ingestion {
 
         Ok(())
     }
+
+    /// Append `record_batch` to the log of the table with `table_name` in the write-ahead log and
+    /// return the batch id it was given. If the write-ahead log is disabled, [`None`] is returned.
+    /// If `record_batch` could not be appended, return [`ModelarDbServerError`].
+    async fn append_to_write_ahead_log(
+        &self,
+        table_name: &str,
+        record_batch: &RecordBatch,
+    ) -> Result<Option<u64>> {
+        if let Some(write_ahead_log) = &self.maybe_write_ahead_log {
+            // A read lock is used since the table log is locked internally before it is appended to.
+            let batch_id = write_ahead_log
+                .read()
+                .await
+                .append_to_table_log(table_name, record_batch)?;
+
+            Ok(Some(batch_id))
+        } else {
+            Ok(None)
+        }
+    }
+
 }
 
 /// Return a [`MemoryReservation`] for the table with `table_name` that reserves memory from
