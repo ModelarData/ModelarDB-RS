@@ -396,6 +396,47 @@ impl Ingestion {
 
         Ok(())
     }
+
+    /// Return the amount of memory currently used for storing ingested data in bytes.
+    pub(super) fn ingested_used_memory_in_bytes(&self) -> u64 {
+        self.memory_pool.reserved() as u64
+    }
+
+    /// Set the amount of memory for storing ingested data to `new_value` bytes. If the memory
+    /// currently used is above the new value, buffers are flushed when more memory is needed.
+    pub(super) fn set_ingested_reserved_memory_in_bytes(&self, new_value: u64) {
+        self.memory_pool.set_pool_size(new_value as usize);
+    }
+
+    /// Return the number of bytes a table's buffer can hold before it is flushed.
+    fn buffer_size_threshold_in_bytes(&self) -> u64 {
+        self.buffer_size_threshold_in_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Set the number of bytes a table's buffer can hold before it is flushed to `new_value`. The
+    /// new value takes effect the next time data is ingested into each table.
+    pub(super) fn set_buffer_size_threshold_in_bytes(&self, new_value: u64) {
+        self.buffer_size_threshold_in_bytes
+            .store(new_value, Ordering::Relaxed);
+    }
+
+    /// Set the segment size threshold of the write-ahead log to `new_value`. The new value applies
+    /// to the log of each table and is used the next time data is appended to it. If the
+    /// write-ahead log is disabled, return [`ModelarDbServerError`].
+    pub(super) async fn set_segment_size_threshold_in_bytes(&self, new_value: u64) -> Result<()> {
+        let write_ahead_log = self.maybe_write_ahead_log.as_ref().ok_or_else(|| {
+            ModelarDbServerError::InvalidState(
+                "Cannot set segment size threshold when WAL is disabled.".to_owned(),
+            )
+        })?;
+
+        write_ahead_log
+            .write()
+            .await
+            .set_segment_size_threshold_in_bytes(new_value);
+
+        Ok(())
+    }
 }
 
 /// Return a [`MemoryReservation`] for the table with `table_name` that reserves memory from
