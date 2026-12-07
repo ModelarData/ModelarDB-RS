@@ -645,7 +645,7 @@ mod tests {
         ingest_record_batch(&ingestion).await;
         drop(ingestion);
 
-        let ingestion = open_ingestion(&temp_dir).await;
+        let ingestion = open_ingestion(&temp_dir, true).await;
         assert!(read_record_batch(&ingestion, TABLE_NAME).await.is_none());
         assert_eq!(unpersisted_batches(&ingestion).await.len(), 1);
 
@@ -668,7 +668,7 @@ mod tests {
         ingestion.flush().await.unwrap();
         drop(ingestion);
 
-        let ingestion = open_ingestion(&temp_dir).await;
+        let ingestion = open_ingestion(&temp_dir, true).await;
         assert_eq!(
             read_record_batch(&ingestion, TABLE_NAME).await.unwrap(),
             bounded_record_batch()
@@ -758,6 +758,19 @@ mod tests {
         assert_eq!(ingestion.buffer_size_threshold_in_bytes(), 1);
     }
 
+    #[tokio::test]
+    async fn test_set_segment_size_threshold_in_bytes_without_write_ahead_log() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let ingestion = open_ingestion(&temp_dir, false).await;
+
+        let result = ingestion.set_segment_size_threshold_in_bytes(1).await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Invalid State Error: Cannot set segment size threshold when WAL is disabled."
+        );
+    }
+
     /// Create an [`Ingestion`] as described in [`open_ingestion()`] for a local data folder in a
     /// [`TempDir`] that contains the table created by [`table::TABLE_SQL`].
     async fn create_ingestion_with_table() -> (TempDir, Ingestion) {
@@ -771,25 +784,32 @@ mod tests {
     /// in a [`TempDir`].
     async fn create_ingestion() -> (TempDir, Ingestion) {
         let temp_dir = tempfile::tempdir().unwrap();
-        let ingestion = open_ingestion(&temp_dir).await;
+        let ingestion = open_ingestion(&temp_dir, true).await;
 
         (temp_dir, ingestion)
     }
 
-    /// Open an [`Ingestion`] with the write-ahead log enabled for the local data folder in
-    /// `temp_dir`. The reserved memory and the buffer size threshold are 64 MiB, so the data
-    /// ingested by the tests is only flushed on request unless they are changed.
-    async fn open_ingestion(temp_dir: &TempDir) -> Ingestion {
+    /// Open an [`Ingestion`] for the local data folder in `temp_dir`. If `with_write_ahead_log` is
+    /// `true`, the write-ahead log is enabled. The reserved memory and the buffer size threshold
+    /// are 64 MiB, so the data ingested by the tests is only flushed on request unless they are
+    /// changed.
+    async fn open_ingestion(temp_dir: &TempDir, with_write_ahead_log: bool) -> Ingestion {
         let local_data_folder = Arc::new(DataFolder::open_local(temp_dir.path()).await.unwrap());
 
-        let write_ahead_log = WriteAheadLog::try_new(&local_data_folder, 64 * 1024 * 1024)
-            .await
-            .unwrap();
+        let maybe_write_ahead_log = if with_write_ahead_log {
+            Some(
+                WriteAheadLog::try_new(&local_data_folder, 64 * 1024 * 1024)
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
 
         Ingestion::try_new(
             local_data_folder,
             Arc::new(TableStates::new()),
-            Some(write_ahead_log),
+            maybe_write_ahead_log,
             64 * 1024 * 1024,
             64 * 1024 * 1024,
         )
