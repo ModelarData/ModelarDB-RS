@@ -131,6 +131,41 @@ impl Ingestion {
         }
     }
 
+    /// Write the data in `buffer` of the table with `table_name` to the local data folder in a
+    /// single commit, clear the buffer, and mark its batches as persisted in the write-ahead log if
+    /// it is enabled. If the data could not be written, the buffer is not changed and
+    /// [`ModelarDbServerError`] is returned.
+    async fn flush_table_buffer(&self, table_name: &str, buffer: &mut TableBuffer) -> Result<()> {
+        if buffer.is_empty() {
+            return Ok(());
+        }
+
+        let batch_ids = buffer.batch_ids().clone();
+        self.local_data_folder
+            .write_record_batches(table_name, buffer.record_batches(), batch_ids.clone())
+            .await?;
+
+        // The buffer is cleared as soon as the data has been written, so it is never written twice.
+        buffer.clear();
+
+        if let Some(write_ahead_log) = &self.maybe_write_ahead_log
+            && !batch_ids.is_empty()
+        {
+            // The error is only logged since the data has been written. The batch ids are in the
+            // commit metadata, so the write-ahead log finds them when the server is started again.
+            if let Err(error) = write_ahead_log
+                .read()
+                .await
+                .mark_batches_as_persisted_in_table_log(table_name, batch_ids)
+            {
+                warn!(
+                    "Failed to mark batches as persisted for the table '{table_name}' due to: {error}"
+                );
+            }
+        }
+
+        Ok(())
+    }
 }
 
 /// Return a [`MemoryReservation`] for the table with `table_name` that reserves memory from
