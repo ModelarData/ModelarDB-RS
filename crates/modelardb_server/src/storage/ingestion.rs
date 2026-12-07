@@ -461,6 +461,31 @@ mod tests {
     const ROW_COUNT: usize = 10;
 
     const SECOND_TABLE_NAME: &str = "second_test_table";
+
+    // Tests for create_table().
+    #[tokio::test]
+    async fn test_create_table() {
+        let (_temp_dir, ingestion) = create_ingestion().await;
+
+        create_table(&ingestion, table::table_metadata()).await;
+
+        assert!(ingestion.table_states.contains(TABLE_NAME));
+        assert!(unpersisted_batches(&ingestion).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_create_existing_table() {
+        let (_temp_dir, ingestion) = create_ingestion_with_table().await;
+
+        let result = ingestion
+            .create_table(Arc::new(table::table_metadata()))
+            .await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("Invalid Argument Error: Table with name '{TABLE_NAME}' already exists.")
+        );
+    }
     /// Create an [`Ingestion`] as described in [`open_ingestion()`] for a local data folder in a
     /// [`TempDir`] that contains the table created by [`table::TABLE_SQL`].
     async fn create_ingestion_with_table() -> (TempDir, Ingestion) {
