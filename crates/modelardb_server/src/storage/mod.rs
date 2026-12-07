@@ -13,54 +13,50 @@
  * limitations under the License.
  */
 
-//! Ingests data points into temporary in-memory buffers that can be spilled to immutable Apache
-//! Parquet files if necessary, uses the compression component to compress these buffers when they
-//! are full or [`StorageEngine::flush()`] is called, stores the resulting data points compressed as
-//! metadata and models in in-memory buffers to batch them before saving them to immutable Apache
-//! Parquet files. The path to the Apache Parquet files containing relevant compressed data points
-//! for a query can be retrieved by the query engine using
-//! [`DataFolder`](modelardb_storage::data_folder::DataFolder).
+//! Buffers the data ingested into each table in memory and flushes it to the local data folder as
+//! Apache Parquet files in Delta Lake. If the write-ahead log is enabled, the data is logged before
+//! it is buffered, so data that has not been flushed when the server terminates is replayed when it
+//! is started again. The local data folder is maintained by a periodic task that compacts each
+//! table and transfers its data to the remote data folder if one is given.
 
-mod compressed_data_buffer;
-mod compressed_data_manager;
-pub(super) mod data_sinks; // pub(super) so it can be used in context.rs.
+pub(super) mod data_sink;
 mod data_storage_compactor;
 mod data_transfer;
-mod types;
-mod uncompressed_data_buffer;
-mod uncompressed_data_manager;
+mod ingestion;
+mod maintenance;
+mod memory_pool;
+mod table_state;
 
 use std::sync::Arc;
 
 use datafusion::arrow::record_batch::RecordBatch;
-use modelardb_types::types::TimeSeriesTableMetadata;
-use tokio::runtime::Handle;
-use tokio::sync::RwLock;
+use modelardb_storage::data_folder::DataFolder;
+use modelardb_storage::write_ahead_log::WriteAheadLog;
+use modelardb_types::types::TableMetadata;
 
-use crate::configuration::{ConfigurationManager, WalMode};
+use crate::configuration::ConfigurationManager;
 use crate::data_folders::DataFolders;
-use crate::error::{ModelarDbServerError, Result};
-use crate::storage::compressed_data_manager::CompressedDataManager;
-use crate::storage::data_storage_compactor::DataStorageCompactor;
-use crate::storage::data_transfer::DataTransfer;
-use crate::storage::types::{Channels, MemoryPool, Message};
-use crate::storage::uncompressed_data_buffer::IngestedDataBuffer;
-use crate::storage::uncompressed_data_manager::UncompressedDataManager;
+use crate::error::{Result, table_does_not_exist_error};
+use crate::storage::ingestion::Ingestion;
+use crate::storage::maintenance::Maintenance;
+use crate::storage::table_state::TableStates;
 
-
-/// Manages all uncompressed and compressed data, both while being stored in memory during ingestion
-/// and when persisted to disk afterward.
+/// Manages the data ingested into each table, both while it is buffered in memory and after it is
+/// flushed to the local data folder. Data in memory is not read by queries, so ingested data can
+/// only be queried once it has been flushed. [`Ingestion`] ingests and flushes the data, and
+/// [`Maintenance`] compacts and transfers the data in the local data folder. The
+/// [`StorageEngine`] coordinates them for the operations that need both, i.e., TRUNCATE, DROP,
+/// and closing it.
 pub struct StorageEngine {
-    /// Manager that contains and controls all uncompressed data.
-    uncompressed_data_manager: Arc<UncompressedDataManager>,
-    /// Manager that contains and controls all compressed data.
-    compressed_data_manager: Arc<CompressedDataManager>,
-    /// Track how much memory is left for storing uncompressed and compressed data.
-    memory_pool: Arc<MemoryPool>,
-    /// Unbounded channels used by the threads to communicate.
-    channels: Arc<Channels>,
-    /// The mode of the write-ahead log used to determine whether data is logged before ingestion.
-    wal_mode: WalMode,
+    /// The data folder that ingested data is flushed to.
+    local_data_folder: Arc<DataFolder>,
+    /// The state of each table in the local data folder.
+    table_states: Arc<TableStates>,
+    /// Ingests data into the tables and flushes it to the local data folder.
+    ingestion: Ingestion,
+    /// Compacts the tables in the local data folder and transfers their data to the remote data
+    /// folder if one is given.
+    maintenance: Arc<Maintenance>,
 }
 
 impl StorageEngine {
