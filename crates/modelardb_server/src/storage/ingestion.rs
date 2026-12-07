@@ -82,6 +82,33 @@ impl Ingestion {
             maybe_write_ahead_log: maybe_write_ahead_log.map(RwLock::new),
         })
     }
+
+    /// Add the table with `table_metadata` and create its log in the write-ahead log if it is
+    /// enabled. If the table already exists or its log could not be created, return
+    /// [`ModelarDbServerError`].
+    pub(super) async fn create_table(&self, table_metadata: Arc<TableMetadata>) -> Result<()> {
+        let table_name = &table_metadata.name;
+
+        if self.table_states.contains(table_name) {
+            return Err(ModelarDbServerError::InvalidArgument(format!(
+                "Table with name '{table_name}' already exists."
+            )));
+        }
+
+        if let Some(write_ahead_log) = &self.maybe_write_ahead_log {
+            write_ahead_log
+                .write()
+                .await
+                .create_table_log(&table_metadata)
+                .await?;
+        }
+
+        let memory_reservation = memory_reservation(&self.memory_pool, table_name);
+        self.table_states
+            .insert(TableState::new(table_metadata, memory_reservation));
+
+        Ok(())
+    }
 }
 
 /// Return a [`MemoryReservation`] for the table with `table_name` that reserves memory from
