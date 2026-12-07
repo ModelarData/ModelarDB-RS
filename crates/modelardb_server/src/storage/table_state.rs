@@ -18,7 +18,6 @@
 //! and the map from the name of each table to its state.
 
 use std::collections::HashSet;
-use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -266,17 +265,15 @@ impl TableBuffer {
         &self.batch_ids
     }
 
-    /// Remove all data from the buffer, free the memory reserved for it, and return the ids the
-    /// write-ahead log gave the removed batches.
-    pub(super) fn clear(&mut self) -> HashSet<u64> {
+    /// Remove all data from the buffer and free the memory reserved for it.
+    pub(super) fn clear(&mut self) {
         self.record_batches.clear();
         self.pending_record_batches.clear();
         self.pending_row_count = 0;
         self.pending_memory_size = 0;
         self.memory_reservation.free();
         self.maybe_last_append = None;
-
-        mem::take(&mut self.batch_ids)
+        self.batch_ids.clear();
     }
 }
 
@@ -479,9 +476,8 @@ mod tests {
             Some(1),
         );
 
-        let batch_ids = buffer.clear();
+        buffer.clear();
 
-        assert_eq!(batch_ids, HashSet::from([0, 1]));
         assert!(buffer.is_empty());
         assert!(buffer.record_batches().is_empty());
         assert!(buffer.pending_record_batches.is_empty());
