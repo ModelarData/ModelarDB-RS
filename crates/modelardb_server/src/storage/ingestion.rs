@@ -320,6 +320,42 @@ impl Ingestion {
 
         Ok(())
     }
+
+    /// Ingest the batches in the write-ahead log that have not been persisted to the local data
+    /// folder, so data that was ingested but not flushed before the server terminated is not lost.
+    /// The error bounds are applied to the data again since the write-ahead log stores it without
+    /// them. Must be called before data is ingested. If the batches could not be read or ingested,
+    /// return [`ModelarDbServerError`].
+    pub(super) async fn replay_write_ahead_log(&self) -> Result<()> {
+        let Some(write_ahead_log) = &self.maybe_write_ahead_log else {
+            warn!("WAL is disabled.");
+            return Ok(());
+        };
+
+        for table_state in self.table_states.all() {
+            let table_name = &table_state.table_metadata.name;
+
+            let unpersisted_batches = write_ahead_log
+                .read()
+                .await
+                .unpersisted_batches_in_table_log(table_name)?;
+
+            if !unpersisted_batches.is_empty() {
+                warn!(
+                    table = %table_name,
+                    batch_count = unpersisted_batches.len(),
+                    "Replaying unpersisted batches for table."
+                );
+            }
+
+            for (batch_id, batch) in unpersisted_batches {
+                self.ingest_into_table(&table_state, batch, Some(batch_id))
+                    .await?;
+            }
+        }
+
+        Ok(())
+    }
 }
 
 /// Return a [`MemoryReservation`] for the table with `table_name` that reserves memory from
