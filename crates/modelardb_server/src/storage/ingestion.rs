@@ -378,6 +378,24 @@ impl Ingestion {
 
         Ok(())
     }
+
+    /// Delete the unflushed data of the table with `table_name`, so it is neither flushed nor
+    /// replayed. The data is cleared from `buffer`, which the caller must have locked for writing.
+    /// If the write-ahead log is enabled, the table's log is removed from it. If the log could not
+    /// be removed, return [`ModelarDbServerError`].
+    pub(super) async fn drop_unflushed_data(
+        &self,
+        table_name: &str,
+        buffer: &mut TableBuffer,
+    ) -> Result<()> {
+        buffer.clear();
+
+        if let Some(write_ahead_log) = &self.maybe_write_ahead_log {
+            write_ahead_log.write().await.remove_table_log(table_name)?;
+        }
+
+        Ok(())
+    }
 }
 
 /// Return a [`MemoryReservation`] for the table with `table_name` that reserves memory from
