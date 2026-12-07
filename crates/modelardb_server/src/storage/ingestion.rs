@@ -49,3 +49,47 @@ pub(super) struct Ingestion {
     /// Write-ahead log that ingested data is appended to before it is buffered, if it is enabled.
     maybe_write_ahead_log: Option<RwLock<WriteAheadLog>>,
 }
+
+impl Ingestion {
+    /// Create a new [`Ingestion`] for the tables in `local_data_folder` and insert a [`TableState`]
+    /// for each table into the shared `table_states`. The states are created here since each
+    /// table's buffer reserves memory from the pool owned by the [`Ingestion`]. Ingested data is
+    /// appended to `maybe_write_ahead_log` if it is given. The buffers reserve memory as data is
+    /// appended to them, up to `ingested_reserved_memory_in_bytes` bytes together, and a table's
+    /// buffer is flushed once it holds `buffer_size_threshold_in_bytes` bytes. If the metadata of
+    /// the tables could not be read, return [`ModelarDbServerError`].
+    pub(super) async fn try_new(
+        local_data_folder: Arc<DataFolder>,
+        table_states: Arc<TableStates>,
+        maybe_write_ahead_log: Option<WriteAheadLog>,
+        ingested_reserved_memory_in_bytes: u64,
+        buffer_size_threshold_in_bytes: u64,
+    ) -> Result<Self> {
+        let memory_pool = Arc::new(ResizableMemoryPool::new(
+            ingested_reserved_memory_in_bytes as usize,
+        ));
+
+        for table_metadata in local_data_folder.table_metadata().await? {
+            let memory_reservation = memory_reservation(&memory_pool, &table_metadata.name);
+            table_states.insert(TableState::new(table_metadata, memory_reservation));
+        }
+
+        Ok(Self {
+            local_data_folder,
+            table_states,
+            memory_pool,
+            buffer_size_threshold_in_bytes: AtomicU64::new(buffer_size_threshold_in_bytes),
+            maybe_write_ahead_log: maybe_write_ahead_log.map(RwLock::new),
+        })
+    }
+}
+
+/// Return a [`MemoryReservation`] for the table with `table_name` that reserves memory from
+/// `memory_pool`.
+fn memory_reservation(
+    memory_pool: &Arc<ResizableMemoryPool>,
+    table_name: &str,
+) -> MemoryReservation {
+    let memory_pool: Arc<dyn MemoryPool> = memory_pool.clone();
+    MemoryConsumer::new(table_name).register(&memory_pool)
+}
