@@ -110,6 +110,49 @@ impl Ingestion {
         Ok(())
     }
 
+    /// Reserve `memory_size` bytes for data that will be appended to the buffer of the table with
+    /// `table_state` and return the buffer locked for writing. If there is not enough memory, the
+    /// buffer appended to the longest time ago is flushed until there is. The buffer is not locked
+    /// while waiting for memory. If the table has been dropped, `memory_size` is larger than the
+    /// memory reserved for ingested data, or a buffer could not be flushed, return
+    /// [`ModelarDbServerError`].
+    async fn reserve_memory<'a>(
+        &self,
+        table_state: &'a TableState,
+        memory_size: usize,
+    ) -> Result<RwLockWriteGuard<'a, TableBuffer>> {
+        loop {
+            let pool_size = self.memory_pool.pool_size();
+            if memory_size > pool_size {
+                return Err(ModelarDbServerError::InvalidArgument(format!(
+                    "The data uses {memory_size} bytes, but only {pool_size} bytes are reserved \
+                     for ingested data."
+                )));
+            }
+
+            let mut buffer = table_state.buffer.write().await;
+
+            if table_state.is_dropped() {
+                return Err(table_does_not_exist_error(&table_state.table_metadata.name));
+            }
+
+            if buffer.try_reserve_memory(memory_size).is_ok() {
+                return Ok(buffer);
+            }
+
+            // The buffer is unlocked before flushing, since the flush locks every buffer, including
+            // this one, and would otherwise wait for this lock forever.
+            drop(buffer);
+
+            // If no buffer contains data, the memory is held by other tasks that have reserved it
+            // but not appended their data yet, or it has just been freed by a flush in another
+            // task. The task yields to let the other tasks run before trying again.
+            if !self.flush_least_recently_appended_buffer().await? {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
     /// Append `record_batch` to the log of the table with `table_name` in the write-ahead log and
     /// return the batch id it was given. If the write-ahead log is disabled, [`None`] is returned.
     /// If `record_batch` could not be appended, return [`ModelarDbServerError`].
