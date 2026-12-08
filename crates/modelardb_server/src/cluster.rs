@@ -460,36 +460,26 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_retrieve_and_create_invalid_local_time_series_table() {
+    async fn test_retrieve_and_create_invalid_local_table() {
         let local_temp_dir = tempfile::tempdir().unwrap();
         let remote_temp_dir = tempfile::tempdir().unwrap();
 
         let context = create_context(&local_temp_dir, &remote_temp_dir).await;
         let data_folders = context.data_folders.clone();
+        let remote_data_folder = data_folders.maybe_remote_data_folder.as_ref().unwrap();
 
-        // Create a time series table in the local data folder with the same name as a time series
-        // table in the remote data folder, but with a different schema.
-        create_time_series_table(
-            TIME_SERIES_TABLE_NAME,
-            "local",
-            &data_folders.local_data_folder,
-        )
-        .await;
-
-        create_time_series_table(
-            TIME_SERIES_TABLE_NAME,
-            "remote",
-            data_folders.maybe_remote_data_folder.as_ref().unwrap(),
-        )
-        .await;
+        // Create a table in the local data folder with the same name as a table in the remote data
+        // folder, but with a different schema.
+        create_table(TABLE_NAME, "local", &data_folders.local_data_folder).await;
+        create_table(TABLE_NAME, "remote", remote_data_folder).await;
 
         let result = retrieve_and_create_tables(&context).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
             format!(
-                "Invalid State Error: The time series table '{TIME_SERIES_TABLE_NAME}' has different \
-                metadata in the local data folder compared to the remote data folder."
+                "Invalid State Error: The table '{TABLE_NAME}' has different metadata in the local \
+                data folder compared to the remote data folder."
             )
         );
     }
