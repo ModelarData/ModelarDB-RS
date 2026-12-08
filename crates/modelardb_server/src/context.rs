@@ -180,44 +180,12 @@ impl Context {
     /// from the storage engine, write-ahead log, and Delta Lake. If the table does not exist or if
     /// it could not be truncated, [`ModelarDbServerError`] is returned.
     pub async fn truncate_table(&self, table_name: &str) -> Result<()> {
-        // Deleting the table from the storage engine does not require the table to exist, so the
-        // table is checked first.
+        // Check if the table exists first to provide a consistent error message if it does not.
         if self.check_table_does_not_exist(table_name).await.is_ok() {
             return Err(table_does_not_exist_error(table_name));
         }
 
-        self.drop_table_from_storage_engine(table_name).await?;
-
-        let local_data_folder = &self.data_folders.local_data_folder;
-
-        // If the table is a time series table, truncate the table log file from the write-ahead
-        // log to ensure data is not retained and replayed upon restart.
-        if local_data_folder.is_time_series_table(table_name).await? {
-            let configuration_manager = self.configuration_manager.read().await;
-            if let WalMode::Enabled(write_ahead_log) = configuration_manager.wal_mode() {
-                // We use a read lock since the specific table log is locked internally before being truncated.
-                let write_ahead_log = write_ahead_log.read().await;
-                write_ahead_log.truncate_table_log(table_name)?;
-            }
-        }
-
-        // Delete the table data from the Delta Lake.
-        local_data_folder.truncate_table(table_name).await?;
-
-        Ok(())
-    }
-
-    /// Drop the table from the storage engine by flushing the data managers and clearing the
-    /// table from the data transfer component. The table is marked as dropped in the data transfer
-    /// component first to avoid transferring data to the remote data folder when flushing. If the
-    /// table could not be dropped, [`ModelarDbServerError`] is returned.
-    async fn drop_table_from_storage_engine(&self, table_name: &str) -> Result<()> {
-        let storage_engine = self.storage_engine.write().await;
-        storage_engine.mark_table_as_dropped(table_name).await;
-        storage_engine.flush().await?;
-        storage_engine.clear_table(table_name).await;
-
-        Ok(())
+        self.storage_engine.truncate_table(table_name).await
     }
 
     /// Vacuum the table with `table_name` if it exists. If a retention period is not given, the
