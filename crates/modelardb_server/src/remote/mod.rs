@@ -701,10 +701,10 @@ impl FlightService for FlightServiceHandler {
         )))
     }
 
-    /// Insert data points into a table. The name of the table must be provided as the first element
-    /// of `FlightDescriptor.path` and the schema of the data points must match the schema of the
-    /// table. If the data points are all inserted an empty stream is returned as confirmation,
-    /// otherwise, a `Status` specifying what error occurred is returned.
+    /// Ingest data into a table. The name of the table must be provided as the first element of
+    /// `FlightDescriptor.path` and the schema of the data must match the stored schema of the
+    /// table. If the data is all ingested, an empty stream is returned as confirmation. If not, a
+    /// `Status` specifying what error occurred is returned.
     async fn do_put(
         &self,
         request: Request<Streaming<FlightData>>,
@@ -723,29 +723,15 @@ impl FlightService for FlightServiceHandler {
         let table_name = table_name_from_flight_descriptor(&flight_descriptor)?;
         let normalized_table_name = functions::normalize_name(table_name);
 
-        // Handle the data based on whether it is a normal table or a time series table.
-        if let Some(time_series_table_metadata) = self
+        let table_metadata = self
             .context
-            .time_series_table_metadata_from_default_database_schema(&normalized_table_name)
+            .table_metadata_from_default_database_schema(&normalized_table_name)
             .await
-            .map_err(error_to_status_invalid_argument)?
-        {
-            debug!(
-                "Writing data to time series table '{}'.",
-                normalized_table_name
-            );
-            self.ingest_into_time_series_table(time_series_table_metadata, &mut flight_data_stream)
-                .await?;
-        } else {
-            debug!("Writing data to normal table '{}'.", normalized_table_name);
-            let schema = self
-                .context
-                .schema_of_table_in_default_database_schema(&normalized_table_name)
-                .await
-                .map_err(error_to_status_invalid_argument)?;
-            self.ingest_into_normal_table(&normalized_table_name, &schema, &mut flight_data_stream)
-                .await?;
-        }
+            .map_err(error_to_status_invalid_argument)?;
+
+        debug!("Writing data to table '{}'.", normalized_table_name);
+        self.ingest_into_table(&table_metadata, &mut flight_data_stream)
+            .await?;
 
         // Confirm the data was received.
         Ok(Response::new(Box::pin(stream::empty())))
