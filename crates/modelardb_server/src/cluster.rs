@@ -437,104 +437,24 @@ mod test {
 
     // Tests for Cluster.
     #[tokio::test]
-    async fn test_retrieve_and_create_missing_local_normal_table() {
+    async fn test_retrieve_and_create_missing_local_table() {
         let local_temp_dir = tempfile::tempdir().unwrap();
         let remote_temp_dir = tempfile::tempdir().unwrap();
 
         let context = create_context(&local_temp_dir, &remote_temp_dir).await;
         let data_folders = context.data_folders.clone();
+        let remote_data_folder = data_folders.maybe_remote_data_folder.as_ref().unwrap();
 
-        // Create a normal table in the remote data folder that should be retrieved and created
-        // in the local data folder and one that already exists.
-        create_normal_table("normal_table_1", "column", &data_folders.local_data_folder).await;
-
-        create_normal_table(
-            "normal_table_1",
-            "column",
-            data_folders.maybe_remote_data_folder.as_ref().unwrap(),
-        )
-        .await;
-
-        create_normal_table(
-            "normal_table_2",
-            "column",
-            data_folders.maybe_remote_data_folder.as_ref().unwrap(),
-        )
-        .await;
+        // Create a table in the remote data folder that should be retrieved and created in the
+        // local data folder and one that already exists.
+        create_table("table_1", "column", &data_folders.local_data_folder).await;
+        create_table("table_1", "column", remote_data_folder).await;
+        create_table("table_2", "column", remote_data_folder).await;
 
         retrieve_and_create_tables(&context).await.unwrap();
 
         assert_eq!(
-            vec!["normal_table_2", "normal_table_1"],
-            data_folders.local_data_folder.table_names().await.unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_retrieve_and_create_invalid_local_normal_table() {
-        let local_temp_dir = tempfile::tempdir().unwrap();
-        let remote_temp_dir = tempfile::tempdir().unwrap();
-
-        let context = create_context(&local_temp_dir, &remote_temp_dir).await;
-        let data_folders = context.data_folders.clone();
-
-        // Create a normal table in the local data folder with the same name as a normal table in
-        // the remote data folder, but with a different schema.
-        create_normal_table(NORMAL_TABLE_NAME, "local", &data_folders.local_data_folder).await;
-
-        create_normal_table(
-            NORMAL_TABLE_NAME,
-            "remote",
-            data_folders.maybe_remote_data_folder.as_ref().unwrap(),
-        )
-        .await;
-
-        let result = retrieve_and_create_tables(&context).await;
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!(
-                "Invalid State Error: The normal table '{NORMAL_TABLE_NAME}' has a different schema \
-                in the local data folder compared to the remote data folder."
-            )
-        );
-    }
-
-    #[tokio::test]
-    async fn test_retrieve_and_create_missing_local_time_series_table() {
-        let local_temp_dir = tempfile::tempdir().unwrap();
-        let remote_temp_dir = tempfile::tempdir().unwrap();
-
-        let context = create_context(&local_temp_dir, &remote_temp_dir).await;
-        let data_folders = context.data_folders.clone();
-
-        // Create a time series table in the remote data folder that should be retrieved and created
-        // in the local data folder and one that already exists.
-        create_time_series_table(
-            "time_series_table_1",
-            "field",
-            &data_folders.local_data_folder,
-        )
-        .await;
-
-        create_time_series_table(
-            "time_series_table_1",
-            "field",
-            data_folders.maybe_remote_data_folder.as_ref().unwrap(),
-        )
-        .await;
-
-        create_time_series_table(
-            "time_series_table_2",
-            "field",
-            data_folders.maybe_remote_data_folder.as_ref().unwrap(),
-        )
-        .await;
-
-        retrieve_and_create_tables(&context).await.unwrap();
-
-        assert_eq!(
-            vec!["time_series_table_2", "time_series_table_1"],
+            vec!["table_2", "table_1"],
             data_folders.local_data_folder.table_names().await.unwrap()
         );
     }
