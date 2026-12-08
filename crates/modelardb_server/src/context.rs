@@ -500,63 +500,21 @@ mod tests {
         );
     }
 
+    // Tests for truncate_table().
     #[tokio::test]
-    async fn test_truncate_normal_table() {
+    async fn test_truncate_table() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context_with_normal_table(&temp_dir).await;
+        let context = create_context_with_table(&temp_dir).await;
+        write_record_batch_to_local_data_folder(&context).await;
 
+        context.truncate_table(TABLE_NAME).await.unwrap();
+
+        // The table should not be deleted from the Delta Lake.
         let local_data_folder = &context.data_folders.local_data_folder;
-        let mut delta_table = local_data_folder
-            .delta_table(NORMAL_TABLE_NAME)
-            .await
-            .unwrap();
+        assert!(local_data_folder.table_exists(TABLE_NAME).await.unwrap());
 
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 1);
-
-        context.truncate_table(NORMAL_TABLE_NAME).await.unwrap();
-
-        // The normal table should not be deleted from the Delta Lake.
-        assert!(
-            local_data_folder
-                .is_normal_table(NORMAL_TABLE_NAME)
-                .await
-                .unwrap()
-        );
-
-        // The normal table data should be deleted from the Delta Lake.
-        delta_table.load().await.unwrap();
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_truncate_time_series_table() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context_with_time_series_table(&temp_dir).await;
-
-        let local_data_folder = &context.data_folders.local_data_folder;
-        let mut delta_table = local_data_folder
-            .delta_table(TIME_SERIES_TABLE_NAME)
-            .await
-            .unwrap();
-
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 1);
-
-        context
-            .truncate_table(TIME_SERIES_TABLE_NAME)
-            .await
-            .unwrap();
-
-        // The time series table should not be deleted from the Delta Lake.
-        assert!(
-            local_data_folder
-                .is_time_series_table(TIME_SERIES_TABLE_NAME)
-                .await
-                .unwrap()
-        );
-
-        // The time series table data should be deleted from the Delta Lake.
-        delta_table.load().await.unwrap();
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 0);
+        // The table data should be deleted from the Delta Lake.
+        assert_eq!(active_file_count(&context).await, 0);
     }
 
     #[tokio::test]
@@ -564,11 +522,11 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let context = create_context(&temp_dir).await;
 
-        let result = context.truncate_table("missing_table").await;
+        let result = context.truncate_table(MISSING_TABLE_NAME).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            table_does_not_exist_error("missing_table").to_string()
+            table_does_not_exist_error(MISSING_TABLE_NAME).to_string()
         );
     }
 
