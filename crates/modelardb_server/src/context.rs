@@ -398,11 +398,7 @@ mod tests {
         assert_eq!(*table_metadata[0], table::table_metadata());
 
         // The table should be added to the storage engine, so data can be ingested into it.
-        context
-            .storage_engine
-            .ingest(TABLE_NAME, table::table_record_batch(10))
-            .await
-            .unwrap();
+        ingest_record_batch(&context).await.unwrap();
 
         // The table should be registered in the Apache DataFusion catalog.
         assert_table_exists(&context, TABLE_NAME).await;
@@ -475,6 +471,12 @@ mod tests {
         // The table should be deregistered from the Apache DataFusion session context.
         assert!(context.check_table_does_not_exist(TABLE_NAME).await.is_ok());
 
+        // The table should be removed from the storage engine.
+        assert_eq!(
+            ingest_record_batch(&context).await.unwrap_err().to_string(),
+            table_does_not_exist_error(TABLE_NAME).to_string()
+        );
+
         // The table should be deleted from the Delta Lake.
         assert!(
             !context
@@ -506,6 +508,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let context = create_context_with_table(&temp_dir).await;
         write_record_batch_to_local_data_folder(&context).await;
+        ingest_record_batch(&context).await.unwrap();
 
         context.truncate_table(TABLE_NAME).await.unwrap();
 
@@ -513,8 +516,12 @@ mod tests {
         let local_data_folder = &context.data_folders.local_data_folder;
         assert!(local_data_folder.table_exists(TABLE_NAME).await.unwrap());
 
-        // The table data should be deleted from the Delta Lake.
+        // The table data should be deleted from the Delta Lake and the storage engine.
         assert_eq!(active_file_count(&context).await, 0);
+        assert_eq!(context.storage_engine.ingested_used_memory_in_bytes(), 0);
+
+        // The table should still be in the storage engine, so data can be ingested into it.
+        ingest_record_batch(&context).await.unwrap();
     }
 
     #[tokio::test]
@@ -708,6 +715,15 @@ mod tests {
             result.unwrap_err().to_string(),
             format!("Invalid Argument Error: Table with name '{table_name}' already exists.")
         );
+    }
+
+    /// Ingest a batch of data into the table in the storage engine. If the data could not be
+    /// ingested, return [`ModelarDbServerError`].
+    async fn ingest_record_batch(context: &Context) -> Result<()> {
+        context
+            .storage_engine
+            .ingest(TABLE_NAME, table::table_record_batch(10))
+            .await
     }
 
     /// Write a batch of data directly to the table in the local data folder, so it is saved in its
