@@ -329,6 +329,27 @@ mod tests {
             format!("Invalid Argument Error: Table with name '{TABLE_NAME}' does not exist.")
         );
     }
+
+    // Tests for close().
+    #[tokio::test]
+    async fn test_close() {
+        let (_temp_dir, storage_engine) = create_storage_engine_with_table().await;
+
+        ingest_record_batch(&storage_engine).await;
+        storage_engine.close().await.unwrap();
+
+        let bounded_record_batch = modelardb_compression::apply_error_bounds(
+            &table::table_metadata(),
+            table::table_record_batch(ROW_COUNT),
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_record_batch(&storage_engine).await.unwrap(),
+            bounded_record_batch
+        );
+    }
+
     /// Create a [`StorageEngine`] as described in [`create_storage_engine()`] and create the table
     /// created by [`table::TABLE_SQL`] in its local data folder and in the [`StorageEngine`].
     async fn create_storage_engine_with_table() -> (TempDir, Arc<StorageEngine>) {
