@@ -22,16 +22,16 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::Schema;
 use datafusion::catalog::SchemaProvider;
 use modelardb_types::flight::protocol;
-use modelardb_types::types::TimeSeriesTableMetadata;
+use modelardb_types::types::TableMetadata;
 use sysinfo::{Disks, System};
 use tokio::sync::RwLock;
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::cluster::ClusterMode;
-use crate::configuration::{ConfigurationManager, WalMode};
-use crate::error::{ModelarDbServerError, Result};
+use crate::configuration::ConfigurationManager;
+use crate::error::{ModelarDbServerError, Result, table_does_not_exist_error};
 use crate::storage::StorageEngine;
-use crate::storage::data_sinks::{NormalTableDataSink, TimeSeriesTableDataSink};
+use crate::storage::data_sink::TableDataSink;
 use crate::{DataFolders, ServerArgs};
 
 /// Provides access to the system's configuration and components.
@@ -40,37 +40,31 @@ pub struct Context {
     pub data_folders: DataFolders,
     /// Updatable configuration of the server.
     pub configuration_manager: Arc<RwLock<ConfigurationManager>>,
-    /// Manages all uncompressed and compressed data in the system.
-    pub storage_engine: Arc<RwLock<StorageEngine>>,
+    /// Manages all data ingested into the system.
+    pub storage_engine: Arc<StorageEngine>,
 }
 
 impl Context {
-    /// Create the components needed in the [`Context`] and use them to create the [`Context`]. If the
-    /// configuration manager or storage engine could not be created, [`ModelarDbServerError`] is
-    /// returned.
+    /// Create the components needed in the [`Context`] and use them to create the [`Context`]. If
+    /// the configuration manager or storage engine could not be created, [`ModelarDbServerError`]
+    /// is returned.
     pub async fn try_new(
         data_folders: DataFolders,
         cluster_mode: ClusterMode,
         args: ServerArgs,
     ) -> Result<Self> {
-        let configuration_manager = Arc::new(RwLock::new(
-            ConfigurationManager::try_new(
-                data_folders.local_data_folder.clone(),
-                cluster_mode,
-                args,
-            )
-            .await?,
-        ));
+        let configuration_manager = ConfigurationManager::try_new(
+            data_folders.local_data_folder.clone(),
+            cluster_mode,
+            args,
+        )
+        .await?;
 
-        let wal_mode = configuration_manager.read().await.wal_mode().clone();
-
-        let storage_engine = Arc::new(RwLock::new(
-            StorageEngine::try_new(data_folders.clone(), wal_mode, &configuration_manager).await?,
-        ));
+        let storage_engine = StorageEngine::try_new(&data_folders, &configuration_manager).await?;
 
         Ok(Context {
             data_folders,
-            configuration_manager,
+            configuration_manager: Arc::new(RwLock::new(configuration_manager)),
             storage_engine,
         })
     }
