@@ -48,7 +48,8 @@ pub(super) struct Ingestion {
     buffer_size_threshold_in_bytes: AtomicU64,
     /// Write-ahead log that ingested data is appended to before it is buffered, if it is enabled.
     maybe_write_ahead_log: Option<RwLock<WriteAheadLog>>,
-    /// Whether [`Ingestion::close()`] has been called, so data is no longer ingested.
+    /// Whether [`Ingestion::close()`] has been called. Data is rejected once it is `true`, so no
+    /// data is ingested after the final flush and then lost when the server terminates.
     closed: AtomicBool,
 }
 
@@ -688,7 +689,7 @@ mod tests {
         );
         assert!(unpersisted_batches(&ingestion).await.is_empty());
         assert_eq!(ingestion.ingested_used_memory_in_bytes(), 0);
-        assert_eq!(ingestion.closed.load(Ordering::Relaxed), true);
+        assert!(ingestion.closed.load(Ordering::Relaxed));
     }
 
     // Tests for replay_write_ahead_log().
