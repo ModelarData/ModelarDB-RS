@@ -170,21 +170,31 @@ impl StorageEngine {
         Ok(())
     }
 
-        let compressed_data_manager = Arc::new(CompressedDataManager::new(
-            Arc::new(RwLock::new(data_storage_compactor)),
-            Arc::new(RwLock::new(data_transfer)),
-            data_folders.local_data_folder,
-            channels.clone(),
-            memory_pool.clone(),
-            wal_mode.clone(),
-        ));
+    /// Drop the table with `table_name` by deleting its data from the buffer, its log from the
+    /// write-ahead log if it is enabled, and the table from the local data folder. If the table
+    /// does not exist or could not be dropped, return
+    /// [`ModelarDbServerError`](crate::error::ModelarDbServerError).
+    pub(crate) async fn drop_table(&self, table_name: &str) -> Result<()> {
+        let table_state = self.table_states.get(table_name)?;
+        let _maintenance = table_state.maintenance.lock().await;
+        let mut buffer = table_state.buffer.write().await;
 
-        Ok(Self {
-            uncompressed_data_manager,
-            compressed_data_manager,
-            memory_pool,
-            channels,
-            wal_mode,
-        })
+        if table_state.is_dropped() {
+            return Err(table_does_not_exist_error(table_name));
+        }
+
+        // The table is marked as dropped first, so data waiting to be ingested into it and the
+        // periodic maintenance skip it from now on.
+        table_state.mark_as_dropped();
+
+        self.ingestion
+            .drop_unflushed_data(table_name, &mut buffer)
+            .await?;
+
+        self.local_data_folder.drop_table(table_name).await?;
+        self.table_states.remove(table_name);
+
+        Ok(())
+    }
     }
 }
