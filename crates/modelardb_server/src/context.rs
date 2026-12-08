@@ -69,134 +69,29 @@ impl Context {
         })
     }
 
-    /// Create a normal table with `name` and `schema`. Returns [`ModelarDbServerError`] if the
-    /// table could not be created.
-    pub(crate) async fn create_normal_table(&self, name: &str, schema: &Schema) -> Result<()> {
-        self.check_table_does_not_exist(name).await?;
-        self.register_and_save_normal_table(name, schema).await?;
+    /// Create a table with `table_metadata`, save it to the Delta Lake, add it to the storage
+    /// engine, and register it with Apache DataFusion. If the table already exists or could not be
+    /// created, [`ModelarDbServerError`] is returned.
+    pub(crate) async fn create_table(&self, table_metadata: Arc<TableMetadata>) -> Result<()> {
+        self.check_table_does_not_exist(&table_metadata.name)
+            .await?;
 
-        Ok(())
-    }
-
-    /// Create a normal table, register it with Apache DataFusion, and save it to the Delta Lake. If
-    /// the normal table exists, cannot be registered with Apache DataFusion, or cannot be saved to
-    /// the Delta Lake, return [`ModelarDbServerError`] error.
-    async fn register_and_save_normal_table(
-        &self,
-        table_name: &str,
-        schema: &Schema,
-    ) -> Result<()> {
-        // Create an empty Delta Lake table and save the normal table metadata to the Delta Lake.
+        // Create an empty Delta Lake table and save the table metadata to the Delta Lake.
         self.data_folders
             .local_data_folder
-            .create_normal_table(table_name, schema)
+            .create_table(&table_metadata)
             .await?;
 
-        // Register the normal table with Apache DataFusion.
-        self.register_normal_table(table_name).await?;
-
-        info!("Created normal table '{}'.", table_name);
-
-        Ok(())
-    }
-
-    /// Create a time series table with `time_series_table_metadata`. Returns
-    /// [`ModelarDbServerError`] if the time series table could not be created.
-    pub(crate) async fn create_time_series_table(
-        &self,
-        time_series_table_metadata: &TimeSeriesTableMetadata,
-    ) -> Result<()> {
-        self.check_table_does_not_exist(&time_series_table_metadata.name)
-            .await?;
-        self.register_and_save_time_series_table(time_series_table_metadata)
+        // The table is added to the storage engine before it is registered with Apache DataFusion.
+        // INSERT and do_put both find the table through Apache DataFusion, so data cannot reach the
+        // table before the storage engine can ingest it.
+        self.storage_engine
+            .create_table(table_metadata.clone())
             .await?;
 
-        // Create a file in the write-ahead log to log uncompressed data for the table.
-        let configuration_manager = self.configuration_manager.read().await;
-        if let WalMode::Enabled(write_ahead_log) = configuration_manager.wal_mode() {
-            let mut write_ahead_log = write_ahead_log.write().await;
-            write_ahead_log
-                .create_table_log(time_series_table_metadata)
-                .await?;
-        }
+        self.register_table(table_metadata.clone()).await?;
 
-        Ok(())
-    }
-
-    /// Create a time series table, register it in Apache DataFusion, and save it to the Delta Lake.
-    /// If the time series table exists, cannot be registered with Apache DataFusion, or cannot be
-    /// saved to the Delta Lake, return [`ModelarDbServerError`] error.
-    async fn register_and_save_time_series_table(
-        &self,
-        time_series_table_metadata: &TimeSeriesTableMetadata,
-    ) -> Result<()> {
-        // Create an empty Delta Lake table and save the time series table metadata to the Delta Lake.
-        self.data_folders
-            .local_data_folder
-            .create_time_series_table(time_series_table_metadata)
-            .await?;
-
-        // Register the time series table with Apache DataFusion.
-        self.register_time_series_table(Arc::new(time_series_table_metadata.clone()))
-            .await?;
-
-        info!(
-            "Created time series table '{}'.",
-            time_series_table_metadata.name
-        );
-
-        Ok(())
-    }
-
-    /// For each normal table saved in the Delta Lake, register the normal table in Apache
-    /// DataFusion. If the normal tables could not be retrieved from the Delta Lake or a normal
-    /// table could not be registered, return [`ModelarDbServerError`].
-    pub async fn register_normal_tables(&self) -> Result<()> {
-        // We register the normal tables in the local data folder to avoid registering tables that
-        // NormalTableDataSink cannot write data to.
-        let table_names = self
-            .data_folders
-            .local_data_folder
-            .normal_table_names()
-            .await?;
-
-        for table_name in table_names {
-            self.register_normal_table(&table_name).await?;
-        }
-
-        Ok(())
-    }
-
-    /// Register the normal table with `table_name` in Apache DataFusion. If the normal table does
-    /// not exist or could not be registered with Apache DataFusion, return
-    /// [`ModelarDbServerError`]. [`modelardb_storage::data_folder::DataFolder::register_tables()`]
-    /// is not used so a unique [`NormalTableDataSink`] can be passed per table.
-    async fn register_normal_table(&self, table_name: &str) -> Result<()> {
-        let session_context = self.data_folders.query_data_folder.session_context();
-
-        let delta_table = self
-            .data_folders
-            .query_data_folder
-            .delta_table(table_name)
-            .await?;
-
-        let table_provider = delta_table.table_provider().await?;
-
-        let normal_table_data_sink = Arc::new(NormalTableDataSink::new(
-            table_name.to_owned(),
-            table_provider.schema(),
-            self.storage_engine.clone(),
-        ));
-
-        modelardb_storage::register_normal_table(
-            session_context,
-            table_name,
-            delta_table,
-            normal_table_data_sink,
-        )
-        .await?;
-
-        info!("Registered normal table '{table_name}'.");
+        info!("Created table '{}'.", table_metadata.name);
 
         Ok(())
     }
