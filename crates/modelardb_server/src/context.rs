@@ -423,80 +423,42 @@ mod tests {
         );
     }
 
+    // Tests for register_tables().
     #[tokio::test]
-    async fn test_register_normal_tables() {
-        // The test succeeds if none of the unwrap()s fails.
-
-        // Save a normal table to the Delta Lake.
+    async fn test_register_tables() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
-
-        context
-            .create_normal_table(NORMAL_TABLE_NAME, &table::normal_table_schema())
-            .await
-            .unwrap();
+        create_context_with_table(&temp_dir).await;
 
         // Create a new context to clear the Apache Datafusion catalog.
-        let context_2 = create_context(&temp_dir).await;
+        let context = create_context(&temp_dir).await;
+        context.register_tables().await.unwrap();
 
-        // Register the normal table with Apache DataFusion.
-        context_2.register_normal_tables().await.unwrap();
+        assert_table_exists(&context, TABLE_NAME).await;
     }
 
     #[tokio::test]
-    async fn test_register_time_series_tables() {
-        // The test succeeds if none of the unwrap()s fails.
-
-        // Save a time series table to the Delta Lake.
+    async fn test_insert_into_registered_table() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
+        let context = create_context_with_table(&temp_dir).await;
+        let session_context = context.data_folders.query_data_folder.session_context();
 
-        context
-            .create_time_series_table(&table::time_series_table_metadata())
-            .await
-            .unwrap();
+        // Apache DataFusion requires a value for every column, including the generated column.
+        modelardb_storage::sql_and_concat(
+            session_context,
+            &format!("INSERT INTO {TABLE_NAME} VALUES ('2020-01-01 13:00:00', 1, 0, 2)"),
+        )
+        .await
+        .unwrap();
 
-        // Create a new context to clear the Apache Datafusion catalog.
-        let context_2 = create_context(&temp_dir).await;
+        context.storage_engine.flush().await.unwrap();
 
-        // Register the time series table with Apache DataFusion.
-        context_2.register_time_series_tables().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_drop_normal_table() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
-
-        context
-            .create_normal_table(NORMAL_TABLE_NAME, &table::normal_table_schema())
-            .await
-            .unwrap();
-
-        assert_check_table_does_not_exist_error(&context, NORMAL_TABLE_NAME).await;
-
-        context.drop_table(NORMAL_TABLE_NAME).await.unwrap();
-
-        // The normal table should be deregistered from the Apache DataFusion session context.
-        assert!(
-            context
-                .check_table_does_not_exist(NORMAL_TABLE_NAME)
-                .await
-                .is_ok()
-        );
-
-        // The normal table should be deleted from the Delta Lake.
-        assert!(
-            !context
-                .data_folders
-                .local_data_folder
-                .is_normal_table(NORMAL_TABLE_NAME)
-                .await
-                .unwrap()
-        );
-
-        // The normal table should be deleted from the Delta Lake.
-        assert!(!temp_dir.path().join("tables").exists());
+        let query_result = modelardb_storage::sql_and_concat(
+            session_context,
+            &format!("SELECT * FROM {TABLE_NAME}"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(query_result.num_rows(), 1);
     }
 
     #[tokio::test]
