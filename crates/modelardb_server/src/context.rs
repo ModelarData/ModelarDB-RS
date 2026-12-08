@@ -203,6 +203,9 @@ impl Context {
             return Err(table_does_not_exist_error(table_name));
         }
 
+        // The table is vacuumed without holding any locks in the storage engine since a vacuum
+        // only deletes files that are no longer part of the table and older than the retention
+        // period.
         self.data_folders
             .local_data_folder
             .vacuum_table(table_name, maybe_retention_period_in_seconds)
@@ -225,12 +228,9 @@ impl Context {
             return Err(table_does_not_exist_error(table_name));
         }
 
-        self.data_folders
-            .local_data_folder
+        self.storage_engine
             .optimize_table(table_name, maybe_target_size_in_bytes)
-            .await?;
-
-        Ok(())
+            .await
     }
 
     /// Lookup the [`TimeSeriesTableMetadata`] of the time series table with name `table_name` if it
