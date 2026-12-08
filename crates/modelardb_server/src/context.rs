@@ -374,111 +374,52 @@ mod tests {
 
     const MISSING_TABLE_NAME: &str = "missing_table";
 
+    // Tests for create_table().
     #[tokio::test]
-    async fn test_create_normal_table() {
+    async fn test_create_table() {
         let temp_dir = tempfile::tempdir().unwrap();
         let context = create_context(&temp_dir).await;
 
         context
-            .create_normal_table(NORMAL_TABLE_NAME, &table::normal_table_schema())
+            .create_table(Arc::new(table::table_metadata()))
             .await
             .unwrap();
 
         // A Delta Lake log should be created to save the schema.
-        let folder_path = temp_dir
-            .path()
-            .join("tables")
-            .join(NORMAL_TABLE_NAME)
-            .join("_delta_log");
+        assert_eq!(table::files_in_table_folder(&temp_dir), vec!["_delta_log"]);
 
-        assert!(folder_path.exists());
-
-        // The normal table should be saved to the Delta Lake.
-        assert!(
-            context
-                .data_folders
-                .local_data_folder
-                .is_normal_table(NORMAL_TABLE_NAME)
-                .await
-                .unwrap()
-        );
-
-        // The normal table should be registered in the Apache DataFusion catalog.
-        assert_check_table_does_not_exist_error(&context, NORMAL_TABLE_NAME).await;
-    }
-
-    #[tokio::test]
-    async fn test_create_existing_normal_table() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
-
-        assert!(
-            context
-                .create_normal_table(NORMAL_TABLE_NAME, &table::normal_table_schema())
-                .await
-                .is_ok()
-        );
-
-        let result = context
-            .create_normal_table(NORMAL_TABLE_NAME, &table::normal_table_schema())
-            .await;
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!(
-                "Invalid Argument Error: Table with name '{NORMAL_TABLE_NAME}' already exists."
-            )
-        );
-    }
-
-    #[tokio::test]
-    async fn test_create_time_series_table() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
-
-        context
-            .create_time_series_table(&table::time_series_table_metadata())
-            .await
-            .unwrap();
-
-        // The time series table should be saved to the Delta Lake.
-        let time_series_table_metadata = context
+        // The table should be saved to the Delta Lake.
+        let table_metadata = context
             .data_folders
             .local_data_folder
-            .time_series_table_metadata()
+            .table_metadata()
+            .await
+            .unwrap();
+        assert_eq!(*table_metadata[0], table::table_metadata());
+
+        // The table should be added to the storage engine, so data can be ingested into it.
+        context
+            .storage_engine
+            .ingest(TABLE_NAME, table::table_record_batch(10))
             .await
             .unwrap();
 
-        assert_eq!(
-            time_series_table_metadata.first().unwrap().name,
-            table::time_series_table_metadata().name
-        );
-
-        // The time series table should be registered in the Apache DataFusion catalog.
-        assert_check_table_does_not_exist_error(&context, TIME_SERIES_TABLE_NAME).await;
+        // The table should be registered in the Apache DataFusion catalog.
+        assert_check_table_does_not_exist_error(&context, TABLE_NAME).await;
     }
 
     #[tokio::test]
-    async fn test_create_existing_time_series_table() {
+    async fn test_create_existing_table() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
-
-        assert!(
-            context
-                .create_time_series_table(&table::time_series_table_metadata())
-                .await
-                .is_ok()
-        );
+        let context = create_context_with_table(&temp_dir).await;
 
         let result = context
-            .create_time_series_table(&table::time_series_table_metadata())
+            .create_table(Arc::new(table::table_metadata()))
             .await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            format!(
-                "Invalid Argument Error: Table with name '{TIME_SERIES_TABLE_NAME}' already exists."
-            )
+            format!("Invalid Argument Error: Table with name '{TABLE_NAME}' already exists.")
         );
     }
 
