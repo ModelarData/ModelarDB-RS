@@ -360,11 +360,6 @@ impl Context {
     }
 }
 
-/// Return a [`ModelarDbServerError`] indicating that a table with `table_name` does not exist.
-fn table_does_not_exist_error(table_name: &str) -> ModelarDbServerError {
-    ModelarDbServerError::InvalidArgument(format!("Table with name '{table_name}' does not exist."))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
