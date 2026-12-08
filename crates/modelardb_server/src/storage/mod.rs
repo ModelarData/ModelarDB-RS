@@ -204,5 +204,31 @@ impl StorageEngine {
         self.maintenance.stop().await;
         self.ingestion.flush().await
     }
+
+    /// Return the amount of memory currently used for storing ingested data in bytes.
+    pub(crate) fn ingested_used_memory_in_bytes(&self) -> u64 {
+        self.ingestion.ingested_used_memory_in_bytes()
+    }
+
+    /// Set the amount of memory for storing ingested data as described in
+    /// [`Ingestion::set_ingested_reserved_memory_in_bytes()`].
+    pub(crate) fn set_ingested_reserved_memory_in_bytes(&self, new_value: u64) {
+        self.ingestion
+            .set_ingested_reserved_memory_in_bytes(new_value);
+    }
+
+    /// Set the buffer size threshold as described in
+    /// [`Ingestion::set_buffer_size_threshold_in_bytes()`].
+    pub(crate) fn set_buffer_size_threshold_in_bytes(&self, new_value: u64) {
+        self.ingestion.set_buffer_size_threshold_in_bytes(new_value);
+    }
+
+    /// Set the segment size threshold of the write-ahead log as described in
+    /// [`Ingestion::set_segment_size_threshold_in_bytes()`].
+    pub(crate) async fn set_segment_size_threshold_in_bytes(&self, new_value: u64) -> Result<()> {
+        self.ingestion
+            .set_segment_size_threshold_in_bytes(new_value)
+            .await
+    }
     }
 }
