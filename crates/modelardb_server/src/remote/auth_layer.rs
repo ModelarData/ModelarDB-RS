@@ -216,8 +216,7 @@ async fn authorize_do_get(
 /// Map a parsed [`ModelarDbStatement`] to the required [`Permission`].
 fn permission_for_statement(statement: &ModelarDbStatement) -> Permission {
     match statement {
-        ModelarDbStatement::CreateNormalTable { .. } => Permission::Admin,
-        ModelarDbStatement::CreateTimeSeriesTable(_) => Permission::Admin,
+        ModelarDbStatement::CreateTable(_) => Permission::Admin,
         ModelarDbStatement::DropTable(_) => Permission::Admin,
         ModelarDbStatement::TruncateTable(_, _) => Permission::Admin,
         ModelarDbStatement::Vacuum(_, _, _) => Permission::Admin,
@@ -310,7 +309,7 @@ mod tests {
     use super::*;
 
     use modelardb_auth::authenticator::mock::MockAuthenticator;
-    use modelardb_test::table::{NORMAL_TABLE_SQL, TIME_SERIES_TABLE_SQL};
+    use modelardb_test::table::TABLE_SQL;
 
     const CLUSTER_KEY: &str = "cluster_key";
 
@@ -429,20 +428,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_authorize_do_get_with_create_normal_table_calls_authenticator_with_admin() {
+    async fn test_authorize_do_get_with_create_table_calls_authenticator_with_admin() {
         let authenticator = Arc::new(MockAuthenticator::new());
-        let request = do_get_request(NORMAL_TABLE_SQL);
-
-        let result = authorize(request, Some(&*authenticator), &None).await;
-
-        assert!(result.is_ok());
-        assert_eq!(authenticator.permissions(), vec![Permission::Admin]);
-    }
-
-    #[tokio::test]
-    async fn test_authorize_do_get_with_create_time_series_table_calls_authenticator_with_admin() {
-        let authenticator = Arc::new(MockAuthenticator::new());
-        let request = do_get_request(TIME_SERIES_TABLE_SQL);
+        let request = do_get_request(TABLE_SQL);
 
         let result = authorize(request, Some(&*authenticator), &None).await;
 
