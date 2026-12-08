@@ -786,16 +786,8 @@ impl FlightService for FlightServiceHandler {
                 modelardb_types::flight::deserialize_and_extract_table_metadata(&action.body)
                     .map_err(error_to_status_invalid_argument)?;
 
-            match table_metadata {
-                Table::NormalTable(table_name, schema) => {
-                    self.create_normal_table(&table_name, &schema, request.metadata())
-                        .await?;
-                }
-                Table::TimeSeriesTable(metadata) => {
-                    self.create_time_series_table(&metadata, request.metadata())
-                        .await?;
-                }
-            }
+            self.create_table(Arc::new(table_metadata), request.metadata())
+                .await?;
 
             // Confirm the tables were created.
             Ok(Response::new(Box::pin(stream::empty())))
