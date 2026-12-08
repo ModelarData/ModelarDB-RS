@@ -104,7 +104,20 @@ class TestOperations(unittest.TestCase):
             data_folder = Operations.open_local(temp_dir)
             create_table_in_data_folder(data_folder)
 
-            self.assertEqual(data_folder.schema(TABLE_NAME), table_query_schema())
+            schema = data_folder.schema(TABLE_NAME)
+            self.assertEqual(schema, table_query_schema())
+
+            # The schema should include the error bound or generated expression of each column.
+            # Schema equality in pyarrow ignores metadata, so it is compared separately.
+            self.assertEqual(
+                [field.metadata for field in schema],
+                [
+                    None,
+                    {b"Error Bound": b"1"},
+                    {b"Generated As": b"(absolute_value + relative_value)"},
+                    {b"Error Bound": b"5%"},
+                ],
+            )
 
     def test_data_folder_schema_error(self):
         with TemporaryDirectory() as temp_dir:
