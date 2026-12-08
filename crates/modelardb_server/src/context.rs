@@ -464,39 +464,26 @@ mod tests {
         assert_eq!(query_result.num_rows(), 1);
     }
 
+    // Tests for drop_table().
     #[tokio::test]
-    async fn test_drop_time_series_table() {
+    async fn test_drop_table() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
+        let context = create_context_with_table(&temp_dir).await;
 
-        context
-            .create_time_series_table(&table::time_series_table_metadata())
-            .await
-            .unwrap();
+        context.drop_table(TABLE_NAME).await.unwrap();
 
-        assert_check_table_does_not_exist_error(&context, TIME_SERIES_TABLE_NAME).await;
+        // The table should be deregistered from the Apache DataFusion session context.
+        assert!(context.check_table_does_not_exist(TABLE_NAME).await.is_ok());
 
-        context.drop_table(TIME_SERIES_TABLE_NAME).await.unwrap();
-
-        // The time series table should be deregistered from the Apache DataFusion session context.
-        assert!(
-            context
-                .check_table_does_not_exist(TIME_SERIES_TABLE_NAME)
-                .await
-                .is_ok()
-        );
-
-        // The time series table should be deleted from the Delta Lake.
+        // The table should be deleted from the Delta Lake.
         assert!(
             !context
                 .data_folders
                 .local_data_folder
-                .is_time_series_table(TIME_SERIES_TABLE_NAME)
+                .table_exists(TABLE_NAME)
                 .await
                 .unwrap()
         );
-
-        // The time series table should be deleted from the Delta Lake.
         assert!(!temp_dir.path().join("tables").exists());
     }
 
@@ -505,11 +492,11 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let context = create_context(&temp_dir).await;
 
-        let result = context.drop_table("missing_table").await;
+        let result = context.drop_table(MISSING_TABLE_NAME).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            table_does_not_exist_error("missing_table").to_string()
+            table_does_not_exist_error(MISSING_TABLE_NAME).to_string()
         );
     }
 
