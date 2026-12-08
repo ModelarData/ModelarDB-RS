@@ -364,13 +364,16 @@ impl Context {
 mod tests {
     use super::*;
 
+    use std::collections::HashSet;
+
     use clap::Parser;
     use modelardb_storage::data_folder::DataFolder;
-    use modelardb_test::table::{self, NORMAL_TABLE_NAME, TIME_SERIES_TABLE_NAME};
+    use modelardb_test::table::{self, TABLE_NAME};
     use modelardb_types::types::{MAX_RETENTION_PERIOD_IN_SECONDS, Node, ServerMode};
     use tempfile::TempDir;
 
-    // Tests for Context.
+    const MISSING_TABLE_NAME: &str = "missing_table";
+
     #[tokio::test]
     async fn test_create_normal_table() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1021,7 +1024,44 @@ mod tests {
         );
     }
 
-    /// Create a simple [`Context`] that uses `temp_dir` as the local data folder and query data folder.
+    /// Write a batch of data directly to the table in the local data folder, so it is saved in its
+    /// own file without being buffered in the storage engine.
+    async fn write_record_batch_to_local_data_folder(context: &Context) {
+        context
+            .data_folders
+            .local_data_folder
+            .write_record_batches(TABLE_NAME, &[table::table_record_batch(10)], HashSet::new())
+            .await
+            .unwrap();
+    }
+
+    /// Return the number of active files in the table in the local data folder.
+    async fn active_file_count(context: &Context) -> usize {
+        let delta_table = context
+            .data_folders
+            .local_data_folder
+            .delta_table(TABLE_NAME)
+            .await
+            .unwrap();
+
+        delta_table.get_file_uris().unwrap().count()
+    }
+
+    /// Create a [`Context`] that uses `temp_dir` as the local data folder and query data folder and
+    /// create the table created by [`table::TABLE_SQL`] in it.
+    async fn create_context_with_table(temp_dir: &TempDir) -> Arc<Context> {
+        let context = create_context(temp_dir).await;
+
+        context
+            .create_table(Arc::new(table::table_metadata()))
+            .await
+            .unwrap();
+
+        context
+    }
+
+    /// Create a simple [`Context`] that uses `temp_dir` as the local data folder and query data
+    /// folder.
     async fn create_context(temp_dir: &TempDir) -> Arc<Context> {
         let temp_dir_url = temp_dir.path().to_str().unwrap();
         let local_data_folder = Arc::new(DataFolder::open_local_url(temp_dir_url).await.unwrap());
