@@ -442,10 +442,13 @@ mod tests {
         let context = create_context_with_table(&temp_dir).await;
         let session_context = context.data_folders.query_data_folder.session_context();
 
-        // Apache DataFusion requires a value for every column, including the generated column.
+        // The generated column is left out since it is computed from the stored columns.
         modelardb_storage::sql_and_concat(
             session_context,
-            &format!("INSERT INTO {TABLE_NAME} VALUES ('2020-01-01 13:00:00', 1, 0, 2)"),
+            &format!(
+                "INSERT INTO {TABLE_NAME} (timestamp, absolute_value, relative_value) \
+                 VALUES ('2020-01-01 13:00:00', 1, 2)"
+            ),
         )
         .await
         .unwrap();
