@@ -868,19 +868,11 @@ impl FlightService for FlightServiceHandler {
                         .await
                         .map_err(error_to_status_internal)
                 }
-                Ok(protocol::update_configuration::Setting::UncompressedReservedMemoryInBytes) => {
+                Ok(protocol::update_configuration::Setting::BufferSizeThresholdInBytes) => {
                     let new_value = maybe_new_value.ok_or(invalid_null_error)?;
 
                     configuration_manager
-                        .set_uncompressed_reserved_memory_in_bytes(new_value, storage_engine)
-                        .await
-                        .map_err(error_to_status_internal)
-                }
-                Ok(protocol::update_configuration::Setting::CompressedReservedMemoryInBytes) => {
-                    let new_value = maybe_new_value.ok_or(invalid_null_error)?;
-
-                    configuration_manager
-                        .set_compressed_reserved_memory_in_bytes(new_value, storage_engine)
+                        .set_buffer_size_threshold_in_bytes(new_value, storage_engine)
                         .await
                         .map_err(error_to_status_internal)
                 }
@@ -894,7 +886,7 @@ impl FlightService for FlightServiceHandler {
                     let new_value = maybe_new_value.ok_or(invalid_null_error)?;
 
                     configuration_manager
-                        .set_segment_size_threshold_in_bytes(new_value)
+                        .set_segment_size_threshold_in_bytes(new_value, storage_engine)
                         .await
                         .map_err(error_to_status_internal)
                 }
