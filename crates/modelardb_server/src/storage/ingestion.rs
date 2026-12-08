@@ -18,7 +18,7 @@
 //! buffered in memory until the table's buffer is flushed to the local data folder.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use datafusion::arrow::record_batch::RecordBatch;
@@ -48,6 +48,8 @@ pub(super) struct Ingestion {
     buffer_size_threshold_in_bytes: AtomicU64,
     /// Write-ahead log that ingested data is appended to before it is buffered, if it is enabled.
     maybe_write_ahead_log: Option<RwLock<WriteAheadLog>>,
+    /// Whether [`Ingestion::close()`] has been called, so data is no longer ingested.
+    closed: AtomicBool,
 }
 
 impl Ingestion {
@@ -80,6 +82,7 @@ impl Ingestion {
             memory_pool,
             buffer_size_threshold_in_bytes: AtomicU64::new(buffer_size_threshold_in_bytes),
             maybe_write_ahead_log: maybe_write_ahead_log.map(RwLock::new),
+            closed: AtomicBool::new(false),
         })
     }
 
@@ -113,10 +116,10 @@ impl Ingestion {
     /// Ingest `record_batch` into the table with `table_name`. `record_batch` must have the stored
     /// schema of the table. The error bounds of the table are applied to the data, `record_batch`
     /// is appended to the write-ahead log if it is enabled, and the data is buffered until the
-    /// table's buffer is flushed. If the table does not exist, `record_batch` has another schema,
-    /// `record_batch` is larger than the memory reserved for ingested data, the error bounds could
-    /// not be applied, the data could not be logged, or a buffer could not be flushed to free
-    /// memory, return [`ModelarDbServerError`].
+    /// table's buffer is flushed. If the table does not exist, the [`Ingestion`] is closed,
+    /// `record_batch` has another schema, `record_batch` is larger than the memory reserved for
+    /// ingested data, the error bounds could not be applied, the data could not be logged, or a
+    /// buffer could not be flushed to free memory, return [`ModelarDbServerError`].
     pub(super) async fn ingest(&self, table_name: &str, record_batch: RecordBatch) -> Result<()> {
         let table_state = self.table_states.get(table_name)?;
         self.ingest_into_table(&table_state, record_batch, None)
@@ -182,9 +185,9 @@ impl Ingestion {
     /// Reserve `memory_size` bytes for data that will be appended to the buffer of the table with
     /// `table_state` and return the buffer locked for writing. If there is not enough memory, the
     /// buffer appended to the longest time ago is flushed until there is. The buffer is not locked
-    /// while waiting for memory. If the table has been dropped, `memory_size` is larger than the
-    /// memory reserved for ingested data, or a buffer could not be flushed, return
-    /// [`ModelarDbServerError`].
+    /// while waiting for memory. If the table has been dropped, the [`Ingestion`] is closed,
+    /// `memory_size` is larger than the memory reserved for ingested data, or a buffer could not be
+    /// flushed, return [`ModelarDbServerError`].
     async fn reserve_memory<'a>(
         &self,
         table_state: &'a TableState,
@@ -203,6 +206,14 @@ impl Ingestion {
 
             if table_state.is_dropped() {
                 return Err(table_does_not_exist_error(&table_state.table_metadata.name));
+            }
+
+            // The flag is checked while the buffer is locked, so the data is either appended before
+            // Ingestion::close() flushes the buffer or rejected.
+            if self.closed.load(Ordering::Relaxed) {
+                return Err(ModelarDbServerError::InvalidState(
+                    "Data cannot be ingested since the storage engine is closed.".to_owned(),
+                ));
             }
 
             if buffer.try_reserve_memory(memory_size).is_ok() {
@@ -241,6 +252,16 @@ impl Ingestion {
         } else {
             Ok(None)
         }
+    }
+
+    /// Stop ingesting data and flush the buffers of all tables to the local data folder. Data
+    /// ingested after this is called is rejected, so all data ingested successfully is flushed. If
+    /// a buffer could not be flushed, return [`ModelarDbServerError`].
+    pub(super) async fn close(&self) -> Result<()> {
+        // The flag is set before the buffers are flushed, so data appended to a buffer before it is
+        // flushed is written, and data ingested after it is flushed sees the flag.
+        self.closed.store(true, Ordering::Relaxed);
+        self.flush().await
     }
 
     /// Flush the buffers of all tables to the local data folder. If a buffer could not be flushed,
@@ -549,6 +570,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_ingest_after_close() {
+        let (_temp_dir, ingestion) = create_ingestion_with_table().await;
+
+        ingestion.close().await.unwrap();
+
+        let result = ingestion
+            .ingest(TABLE_NAME, table::table_record_batch(ROW_COUNT))
+            .await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Invalid State Error: Data cannot be ingested since the storage engine is closed."
+        );
+        assert!(unpersisted_batches(&ingestion).await.is_empty());
+        assert_eq!(ingestion.ingested_used_memory_in_bytes(), 0);
+    }
+
+    #[tokio::test]
     async fn test_ingest_data_with_invalid_schema() {
         let (_temp_dir, ingestion) = create_ingestion_with_table().await;
 
@@ -633,6 +672,23 @@ mod tests {
             )
         );
         assert!(unpersisted_batches(&ingestion).await.is_empty());
+    }
+
+    // Tests for close().
+    #[tokio::test]
+    async fn test_close() {
+        let (_temp_dir, ingestion) = create_ingestion_with_table().await;
+
+        ingest_record_batch(&ingestion).await;
+        ingestion.close().await.unwrap();
+
+        assert_eq!(
+            read_record_batch(&ingestion, TABLE_NAME).await.unwrap(),
+            bounded_record_batch()
+        );
+        assert!(unpersisted_batches(&ingestion).await.is_empty());
+        assert_eq!(ingestion.ingested_used_memory_in_bytes(), 0);
+        assert_eq!(ingestion.closed.load(Ordering::Relaxed), true);
     }
 
     // Tests for replay_write_ahead_log().
