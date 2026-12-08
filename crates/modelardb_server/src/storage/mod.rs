@@ -109,6 +109,27 @@ impl StorageEngine {
             maintenance,
         }))
     }
+
+    /// Add the table with `table_metadata` as described in [`Ingestion::create_table()`].
+    pub(crate) async fn create_table(&self, table_metadata: Arc<TableMetadata>) -> Result<()> {
+        self.ingestion.create_table(table_metadata).await
+    }
+
+    /// Ingest `record_batch` into the table with `table_name` as described in
+    /// [`Ingestion::ingest()`].
+    pub(crate) async fn ingest(&self, table_name: &str, record_batch: RecordBatch) -> Result<()> {
+        self.ingestion.ingest(table_name, record_batch).await
+    }
+
+    /// Flush the buffers of all tables as described in [`Ingestion::flush()`].
+    pub(crate) async fn flush(&self) -> Result<()> {
+        self.ingestion.flush().await
+    }
+
+    /// Replay the write-ahead log as described in [`Ingestion::replay_write_ahead_log()`].
+    pub(crate) async fn replay_write_ahead_log(&self) -> Result<()> {
+        self.ingestion.replay_write_ahead_log().await
+    }
             .await?;
 
             Some(data_transfer)
