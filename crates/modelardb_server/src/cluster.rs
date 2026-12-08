@@ -425,9 +425,11 @@ mod test {
     use super::*;
 
     use clap::Parser;
-    use datafusion::arrow::datatypes::{ArrowPrimitiveType, Field};
-    use modelardb_test::table::{NORMAL_TABLE_NAME, TIME_SERIES_TABLE_NAME};
-    use modelardb_types::types::{ArrowTimestamp, ArrowValue, ErrorBound, ServerMode};
+    use datafusion::arrow::datatypes::{ArrowPrimitiveType, Field, Schema};
+    use modelardb_test::table::TABLE_NAME;
+    use modelardb_types::types::{
+        ArrowTimestamp, ArrowValue, ColumnMetadata, ErrorBound, ServerMode,
+    };
     use tempfile::TempDir;
 
     use crate::ServerArgs;
@@ -601,41 +603,23 @@ mod test {
         );
     }
 
-    /// Create a normal table named `table_name` with a single column named `column_name` in
-    /// `data_folder`.
-    async fn create_normal_table(table_name: &str, column_name: &str, data_folder: &DataFolder) {
-        let schema = Schema::new(vec![Field::new(column_name, ArrowValue::DATA_TYPE, false)]);
-
-        data_folder
-            .create_normal_table(table_name, &schema)
-            .await
-            .unwrap();
-    }
-
-    /// Create a time series table named `table_name` with a field column named `column_name` in
-    /// `data_folder`.
-    async fn create_time_series_table(
-        table_name: &str,
-        column_name: &str,
-        data_folder: &DataFolder,
-    ) {
+    /// Create a table named `table_name` in `data_folder` with a timestamp column and a column
+    /// named `column_name` with an error bound.
+    async fn create_table(table_name: &str, column_name: &str, data_folder: &DataFolder) {
         let query_schema = Arc::new(Schema::new(vec![
-            Field::new("timestamp", ArrowTimestamp::DATA_TYPE, false),
-            Field::new(column_name, ArrowValue::DATA_TYPE, false),
+            Field::new("timestamp", ArrowTimestamp::DATA_TYPE, true),
+            Field::new(column_name, ArrowValue::DATA_TYPE, true),
         ]));
 
-        let time_series_table_metadata = TimeSeriesTableMetadata::try_new(
-            table_name.to_owned(),
-            query_schema,
-            vec![ErrorBound::Lossless, ErrorBound::Lossless],
-            vec![None, None],
-        )
-        .unwrap();
+        let column_metadata = vec![
+            ColumnMetadata::Stored(ErrorBound::Lossless),
+            ColumnMetadata::Stored(ErrorBound::try_new_absolute(1.0).unwrap()),
+        ];
 
-        data_folder
-            .create_time_series_table(&time_series_table_metadata)
-            .await
-            .unwrap();
+        let table_metadata =
+            TableMetadata::try_new(table_name.to_owned(), query_schema, column_metadata).unwrap();
+
+        data_folder.create_table(&table_metadata).await.unwrap();
     }
 
     /// Call [`Cluster::retrieve_and_create_tables`] if the [`ClusterMode`] of `context` is
