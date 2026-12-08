@@ -624,56 +624,32 @@ mod tests {
         );
     }
 
+    // Tests for table_metadata_from_default_database_schema().
     #[tokio::test]
-    async fn test_time_series_table_metadata_from_default_database_schema() {
+    async fn test_table_metadata_from_default_database_schema() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
+        let context = create_context_with_table(&temp_dir).await;
 
-        context
-            .create_time_series_table(&table::time_series_table_metadata())
+        let table_metadata = context
+            .table_metadata_from_default_database_schema(TABLE_NAME)
             .await
             .unwrap();
 
-        let metadata = context
-            .time_series_table_metadata_from_default_database_schema(TIME_SERIES_TABLE_NAME)
-            .await
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(metadata.name, table::time_series_table_metadata().name);
+        assert_eq!(*table_metadata, table::table_metadata());
     }
 
     #[tokio::test]
-    async fn test_normal_table_time_series_table_metadata_from_default_database_schema() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
-
-        context
-            .create_normal_table(NORMAL_TABLE_NAME, &table::normal_table_schema())
-            .await
-            .unwrap();
-
-        assert!(
-            context
-                .time_series_table_metadata_from_default_database_schema(NORMAL_TABLE_NAME)
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_missing_time_series_table_metadata_from_default_database_schema() {
+    async fn test_missing_table_metadata_from_default_database_schema() {
         let temp_dir = tempfile::tempdir().unwrap();
         let context = create_context(&temp_dir).await;
 
         let result = context
-            .time_series_table_metadata_from_default_database_schema(TIME_SERIES_TABLE_NAME)
+            .table_metadata_from_default_database_schema(MISSING_TABLE_NAME)
             .await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            table_does_not_exist_error(TIME_SERIES_TABLE_NAME).to_string()
+            table_does_not_exist_error(MISSING_TABLE_NAME).to_string()
         );
     }
 
