@@ -353,7 +353,9 @@ pub struct CloudCredentials {
 mod tests {
     use super::*;
 
-    use arrow::datatypes::{DataType, Field};
+    use std::collections::HashMap;
+
+    use arrow::datatypes::DataType;
     use datafusion::common::ToDFSchema;
     use datafusion::prelude::{col, lit};
     use proptest::property_test;
@@ -463,6 +465,38 @@ mod tests {
             column_metadata,
             "There needs to be at least one stored column.",
         );
+    }
+
+    #[test]
+    fn test_schema_with_column_metadata() {
+        let query_schema = query_schema();
+        let table_metadata = TableMetadata::try_new(
+            TABLE_NAME.to_owned(),
+            query_schema.clone(),
+            column_metadata(&query_schema),
+        )
+        .unwrap();
+
+        let schema = table_metadata.schema_with_column_metadata().unwrap();
+
+        let expected_schema = Schema::new(vec![
+            query_schema.field(0).clone(),
+            query_schema
+                .field(1)
+                .clone()
+                .with_metadata(HashMap::from([("Error Bound".to_owned(), "1".to_owned())])),
+            query_schema.field(2).clone().with_metadata(HashMap::from([(
+                "Generated As".to_owned(),
+                "(absolute_value + relative_value)".to_owned(),
+            )])),
+            query_schema
+                .field(3)
+                .clone()
+                .with_metadata(HashMap::from([("Error Bound".to_owned(), "1%".to_owned())])),
+        ]);
+
+        assert_eq!(schema, expected_schema);
+        assert_ne!(schema, *table_metadata.query_schema);
     }
 
     fn assert_table_metadata_error(
