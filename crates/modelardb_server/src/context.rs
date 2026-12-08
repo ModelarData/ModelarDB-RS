@@ -153,32 +153,18 @@ impl Context {
     /// Arrow Datafusion session context and deleted from the storage engine and Delta Lake. If the
     /// table does not exist or if it could not be dropped, [`ModelarDbServerError`] is returned.
     pub async fn drop_table(&self, table_name: &str) -> Result<()> {
-        // Deregistering the table from the Apache DataFusion session context and deleting the table
-        // from the storage engine does not require the table to exist, so the table is checked first.
+        // Deregistering the table from the Apache DataFusion session context does not require the
+        // table to exist, so the table is checked first.
         if self.check_table_does_not_exist(table_name).await.is_ok() {
             return Err(table_does_not_exist_error(table_name));
         }
 
         // Deregister the table from the Apache DataFusion session context. This is done first to
-        // avoid data being ingested into the table while it is being deleted.
+        // avoid data being ingested into the table while it is being dropped.
         let session_context = self.data_folders.query_data_folder.session_context();
         session_context.deregister_table(table_name)?;
 
-        self.drop_table_from_storage_engine(table_name).await?;
-
-        let local_data_folder = &self.data_folders.local_data_folder;
-
-        // If the table is a time series table, delete the table log file from the write-ahead log.
-        if local_data_folder.is_time_series_table(table_name).await? {
-            let configuration_manager = self.configuration_manager.read().await;
-            if let WalMode::Enabled(write_ahead_log) = configuration_manager.wal_mode() {
-                let mut write_ahead_log = write_ahead_log.write().await;
-                write_ahead_log.remove_table_log(table_name)?;
-            }
-        }
-
-        // Drop the table from the Delta Lake.
-        local_data_folder.drop_table(table_name).await?;
+        self.storage_engine.drop_table(table_name).await?;
 
         // In a cluster, the table is dropped from the remote data folder by the node that received
         // the statement. The other nodes still have the table in their cache, so it is removed here
