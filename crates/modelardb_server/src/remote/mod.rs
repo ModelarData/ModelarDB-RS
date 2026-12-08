@@ -49,7 +49,7 @@ use modelardb_auth::authenticator::Authenticator;
 use modelardb_storage::parser::{self, ModelarDbStatement};
 use modelardb_types::flight::protocol;
 use modelardb_types::functions;
-use modelardb_types::types::{ServerMode, Table, TimeSeriesTableMetadata};
+use modelardb_types::types::{ServerMode, TableMetadata};
 use prost::Message;
 use tonic::metadata::{AsciiMetadataValue, MetadataMap};
 use tonic::transport::{Endpoint, Server};
@@ -280,13 +280,12 @@ impl FlightServiceHandler {
         Self { context }
     }
 
-    /// Create a normal table with the given `table_name` and `schema`. If the node is running in a
-    /// cluster, the table is created in the remote data folder and locally in each node in the
-    /// cluster. If not, the table is only created locally.
-    async fn create_normal_table(
+    /// Create a table with the given `table_metadata`. If the node is running in a cluster, the
+    /// table is created in the remote data folder and locally in each node in the cluster. If not,
+    /// the table is only created locally.
+    async fn create_table(
         &self,
-        table_name: &str,
-        schema: &Schema,
+        table_metadata: Arc<TableMetadata>,
         request_metadata: &MetadataMap,
     ) -> StdResult<(), Status> {
         let configuration_manager = self.context.configuration_manager.read().await;
@@ -297,42 +296,13 @@ impl FlightServiceHandler {
             && request_metadata.get("x-cluster-key").is_none()
         {
             cluster
-                .create_cluster_normal_table(table_name, schema)
+                .create_cluster_table(&table_metadata)
                 .await
                 .map_err(error_to_status_invalid_argument)?;
         }
 
         self.context
-            .create_normal_table(table_name, schema)
-            .await
-            .map_err(error_to_status_invalid_argument)?;
-
-        Ok(())
-    }
-
-    /// Create a time series table with the given `time_series_table_metadata`. If the node is
-    /// running in a cluster, the table is created in the remote data folder and locally in each
-    /// node in the cluster. If not, the table is only created locally.
-    async fn create_time_series_table(
-        &self,
-        time_series_table_metadata: &TimeSeriesTableMetadata,
-        request_metadata: &MetadataMap,
-    ) -> StdResult<(), Status> {
-        let configuration_manager = self.context.configuration_manager.read().await;
-
-        // If the cluster key is in the request, the request is from a peer node, which means the
-        // table has already been created in the remote data folder and propagated to all nodes.
-        if let ClusterMode::MultiNode(cluster) = configuration_manager.cluster_mode()
-            && request_metadata.get("x-cluster-key").is_none()
-        {
-            cluster
-                .create_cluster_time_series_table(time_series_table_metadata)
-                .await
-                .map_err(error_to_status_invalid_argument)?;
-        }
-
-        self.context
-            .create_time_series_table(time_series_table_metadata)
+            .create_table(table_metadata)
             .await
             .map_err(error_to_status_invalid_argument)?;
 
