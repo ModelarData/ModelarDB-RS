@@ -296,6 +296,39 @@ mod tests {
             format!("Invalid Argument Error: Table with name '{TABLE_NAME}' does not exist.")
         );
     }
+
+    // Tests for drop_table().
+    #[tokio::test]
+    async fn test_drop_table() {
+        let (_temp_dir, storage_engine) = create_storage_engine_with_table().await;
+        let table_state = storage_engine.table_states.get(TABLE_NAME).unwrap();
+
+        ingest_record_batch(&storage_engine).await;
+        storage_engine.drop_table(TABLE_NAME).await.unwrap();
+
+        assert!(table_state.is_dropped());
+        assert!(!storage_engine.table_states.contains(TABLE_NAME));
+        assert!(
+            !storage_engine
+                .local_data_folder
+                .table_exists(TABLE_NAME)
+                .await
+                .unwrap()
+        );
+        assert_eq!(storage_engine.ingested_used_memory_in_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_drop_missing_table() {
+        let (_temp_dir, storage_engine) = create_storage_engine().await;
+
+        let result = storage_engine.drop_table(TABLE_NAME).await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("Invalid Argument Error: Table with name '{TABLE_NAME}' does not exist.")
+        );
+    }
     /// Create a [`StorageEngine`] as described in [`create_storage_engine()`] and create the table
     /// created by [`table::TABLE_SQL`] in its local data folder and in the [`StorageEngine`].
     async fn create_storage_engine_with_table() -> (TempDir, Arc<StorageEngine>) {
