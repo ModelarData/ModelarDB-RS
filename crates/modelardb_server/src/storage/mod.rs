@@ -197,12 +197,12 @@ impl StorageEngine {
         Ok(())
     }
 
-    /// Stop the periodic maintenance as described in [`Maintenance::stop()`] and flush the buffers
-    /// of all tables to the local data folder. If a buffer could not be flushed, return
-    /// [`ModelarDbServerError`](crate::error::ModelarDbServerError).
+    /// Stop the periodic maintenance as described in [`Maintenance::stop()`], then stop ingesting
+    /// data and flush the buffers as described in [`Ingestion::close()`]. If a buffer could not be
+    /// flushed, return [`ModelarDbServerError`](crate::error::ModelarDbServerError).
     pub(crate) async fn close(&self) -> Result<()> {
         self.maintenance.stop().await;
-        self.ingestion.flush().await
+        self.ingestion.close().await
     }
 
     /// Return the amount of memory currently used for storing ingested data in bytes.
@@ -347,6 +347,16 @@ mod tests {
         assert_eq!(
             read_record_batch(&storage_engine).await.unwrap(),
             bounded_record_batch
+        );
+
+        // Data ingested after the storage engine is closed is rejected, so it is never lost.
+        let result = storage_engine
+            .ingest(TABLE_NAME, table::table_record_batch(ROW_COUNT))
+            .await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Invalid State Error: Data cannot be ingested since the storage engine is closed."
         );
     }
 
