@@ -230,5 +230,26 @@ impl StorageEngine {
             .set_segment_size_threshold_in_bytes(new_value)
             .await
     }
+
+    /// Set the transfer batch size as described in
+    /// [`Maintenance::set_transfer_batch_size_in_bytes()`].
+    pub(crate) fn set_transfer_batch_size_in_bytes(&self, new_value: Option<u64>) -> Result<()> {
+        self.maintenance.set_transfer_batch_size_in_bytes(new_value)
+    }
+
+    /// Set the optimize target file size as described in
+    /// [`Maintenance::set_optimize_target_file_size_in_bytes()`].
+    pub(crate) fn set_optimize_target_file_size_in_bytes(&self, new_value: u64) {
+        self.maintenance
+            .set_optimize_target_file_size_in_bytes(new_value);
+    }
+
+    /// Set the vacuum retention period as described in
+    /// [`Maintenance::set_vacuum_retention_period_in_seconds()`].
+    pub(crate) fn set_vacuum_retention_period_in_seconds(&self, new_value: u64) {
+        self.maintenance
+            .set_vacuum_retention_period_in_seconds(new_value);
+    }
+}
     }
 }
