@@ -267,6 +267,35 @@ mod tests {
 
     /// Number of rows in the batches ingested by [`ingest_record_batch()`].
     const ROW_COUNT: usize = 10;
+
+    // Tests for truncate_table().
+    #[tokio::test]
+    async fn test_truncate_table() {
+        let (_temp_dir, storage_engine) = create_storage_engine_with_table().await;
+
+        // Data should be deleted both from the Delta Lake and from the buffer.
+        ingest_record_batch(&storage_engine).await;
+        storage_engine.flush().await.unwrap();
+        ingest_record_batch(&storage_engine).await;
+
+        storage_engine.truncate_table(TABLE_NAME).await.unwrap();
+        storage_engine.flush().await.unwrap();
+
+        assert!(read_record_batch(&storage_engine).await.is_none());
+        assert_eq!(storage_engine.ingested_used_memory_in_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_truncate_missing_table() {
+        let (_temp_dir, storage_engine) = create_storage_engine().await;
+
+        let result = storage_engine.truncate_table(TABLE_NAME).await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("Invalid Argument Error: Table with name '{TABLE_NAME}' does not exist.")
+        );
+    }
     /// Create a [`StorageEngine`] as described in [`create_storage_engine()`] and create the table
     /// created by [`table::TABLE_SQL`] in its local data folder and in the [`StorageEngine`].
     async fn create_storage_engine_with_table() -> (TempDir, Arc<StorageEngine>) {
