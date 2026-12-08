@@ -315,27 +315,11 @@ impl Context {
         let (used_disk_space_in_bytes, total_disk_space_in_bytes) =
             self.local_data_folder_disk_space();
 
-        let configuration_manager = self.configuration_manager.read().await;
-        let storage_engine = self.storage_engine.read().await;
-
-        let ingested_reserved_memory_in_bytes =
-            configuration_manager.ingested_reserved_memory_in_bytes();
-        let uncompressed_reserved_memory_in_bytes =
-            configuration_manager.uncompressed_reserved_memory_in_bytes();
-        let compressed_reserved_memory_in_bytes =
-            configuration_manager.compressed_reserved_memory_in_bytes();
-
-        // The used memory is the reserved memory minus the available remaining memory. The
-        // remaining memory can be negative when the reserved memory is decreased below what is
-        // currently in use, so treat a negative value as zero.
-        let ingested_used_memory_in_bytes = ingested_reserved_memory_in_bytes
-            - storage_engine.remaining_ingested_memory_in_bytes().max(0) as u64;
-        let uncompressed_used_memory_in_bytes = uncompressed_reserved_memory_in_bytes
-            - storage_engine
-                .remaining_uncompressed_memory_in_bytes()
-                .max(0) as u64;
-        let compressed_used_memory_in_bytes = compressed_reserved_memory_in_bytes
-            - storage_engine.remaining_compressed_memory_in_bytes().max(0) as u64;
+        let ingested_reserved_memory_in_bytes = self
+            .configuration_manager
+            .read()
+            .await
+            .ingested_reserved_memory_in_bytes();
 
         protocol::NodeMetrics {
             cpu_usage_percentage,
@@ -344,12 +328,8 @@ impl Context {
             total_memory_in_bytes,
             used_disk_space_in_bytes,
             total_disk_space_in_bytes,
-            ingested_used_memory_in_bytes,
+            ingested_used_memory_in_bytes: self.storage_engine.ingested_used_memory_in_bytes(),
             ingested_reserved_memory_in_bytes,
-            uncompressed_used_memory_in_bytes,
-            uncompressed_reserved_memory_in_bytes,
-            compressed_used_memory_in_bytes,
-            compressed_reserved_memory_in_bytes,
         }
     }
 
