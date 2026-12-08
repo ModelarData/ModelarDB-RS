@@ -96,58 +96,48 @@ impl Context {
         Ok(())
     }
 
-    /// For each time series table saved in the Delta Lake, register the time series table in Apache
-    /// DataFusion. If the time series tables could not be retrieved from the Delta Lake or a time
-    /// series table could not be registered, return [`ModelarDbServerError`].
-    pub async fn register_time_series_tables(&self) -> Result<()> {
-        // We register the time series tables in the local data folder to avoid registering tables
-        // that TimeSeriesTableDataSink cannot write data to.
-        let time_series_table_metadata = self
-            .data_folders
-            .local_data_folder
-            .time_series_table_metadata()
-            .await?;
+    /// For each table saved in the Delta Lake, register the table in Apache DataFusion. If the
+    /// tables could not be retrieved from the Delta Lake or a table could not be registered, return
+    /// [`ModelarDbServerError`].
+    pub async fn register_tables(&self) -> Result<()> {
+        // We register the tables from the local data folder to avoid registering tables that
+        // TableDataSink cannot write data to.
+        let table_metadata = self.data_folders.local_data_folder.table_metadata().await?;
 
-        for metadata in time_series_table_metadata {
-            self.register_time_series_table(metadata).await?;
+        for metadata in table_metadata {
+            self.register_table(metadata).await?;
         }
 
         Ok(())
     }
 
-    /// Register the time series table with `time_series_table_metadata` in Apache DataFusion. If
-    /// the time series table does not exist or could not be registered with Apache DataFusion,
-    /// return [`ModelarDbServerError`].
-    /// [`modelardb_storage::data_folder::DataFolder::register_tables()`] is not used so a unique
-    /// [`TimeSeriesTableDataSink`] can be passed per table.
-    async fn register_time_series_table(
-        &self,
-        time_series_table_metadata: Arc<TimeSeriesTableMetadata>,
-    ) -> Result<()> {
+    /// Register the table with `table_metadata` in Apache DataFusion. If the table does not exist
+    /// or could not be registered with Apache DataFusion, return [`ModelarDbServerError`].
+    /// [`modelardb_storage::data_folder::DataFolder::register_tables()`] is not used, so a unique
+    /// [`TableDataSink`] can be passed per table.
+    async fn register_table(&self, table_metadata: Arc<TableMetadata>) -> Result<()> {
         let session_context = self.data_folders.query_data_folder.session_context();
 
         let delta_table = self
             .data_folders
             .query_data_folder
-            .delta_table(&time_series_table_metadata.name)
+            .delta_table(&table_metadata.name)
             .await?;
 
-        let time_series_table_data_sink = Arc::new(TimeSeriesTableDataSink::new(
-            time_series_table_metadata.clone(),
+        let table_data_sink = Arc::new(TableDataSink::new(
+            table_metadata.clone(),
             self.storage_engine.clone(),
         ));
 
-        modelardb_storage::register_time_series_table(
+        modelardb_storage::register_table(
             session_context,
             delta_table,
-            time_series_table_metadata.clone(),
-            time_series_table_data_sink,
-        )?;
+            table_metadata.clone(),
+            table_data_sink,
+        )
+        .await?;
 
-        info!(
-            "Registered time series table '{}'.",
-            &time_series_table_metadata.name
-        );
+        info!("Registered table '{}'.", table_metadata.name);
 
         Ok(())
     }
