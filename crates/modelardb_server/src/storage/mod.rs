@@ -146,12 +146,29 @@ impl StorageEngine {
     pub(crate) async fn transfer(&self) -> Result<()> {
         self.maintenance.transfer().await
     }
+
+    /// Delete all data in the table with `table_name` from the buffer, the write-ahead log if it is
+    /// enabled, and the local data folder. If the table does not exist or its data could not be
+    /// deleted, return [`ModelarDbServerError`](crate::error::ModelarDbServerError).
+    pub(crate) async fn truncate_table(&self, table_name: &str) -> Result<()> {
+        let table_state = self.table_states.get(table_name)?;
+        let _maintenance = table_state.maintenance.lock().await;
+        let mut buffer = table_state.buffer.write().await;
+
+        if table_state.is_dropped() {
+            return Err(table_does_not_exist_error(table_name));
+        }
+
+        // The unflushed data is deleted first, so it cannot be flushed or replayed after the table
+        // is truncated.
+        self.ingestion
+            .truncate_unflushed_data(table_name, &mut buffer)
             .await?;
 
-            Some(data_transfer)
-        } else {
-            None
-        };
+        self.local_data_folder.truncate_table(table_name).await?;
+
+        Ok(())
+    }
 
         let compressed_data_manager = Arc::new(CompressedDataManager::new(
             Arc::new(RwLock::new(data_storage_compactor)),
