@@ -563,7 +563,8 @@ impl FlightService for FlightServiceHandler {
         Err(Status::unimplemented("Not implemented."))
     }
 
-    /// Provide the schema of a table in the catalog. The name of the table must be provided as the
+    /// Provide the schema of a table in the catalog with the error bound or generated expression of
+    /// each column in the metadata of its field. The name of the table must be provided as the
     /// first element in `FlightDescriptor.path`.
     async fn get_schema(
         &self,
@@ -571,11 +572,15 @@ impl FlightService for FlightServiceHandler {
     ) -> StdResult<Response<SchemaResult>, Status> {
         let flight_descriptor = request.into_inner();
         let table_name = table_name_from_flight_descriptor(&flight_descriptor)?;
-        let schema = self
+        let table_metadata = self
             .context
-            .schema_of_table_in_default_database_schema(table_name)
+            .table_metadata_from_default_database_schema(table_name)
             .await
             .map_err(error_to_status_invalid_argument)?;
+
+        let schema = table_metadata
+            .schema_with_column_metadata()
+            .map_err(error_to_status_internal)?;
 
         let options = IpcWriteOptions::default();
         let schema_as_ipc = SchemaAsIpc::new(&schema, &options);
