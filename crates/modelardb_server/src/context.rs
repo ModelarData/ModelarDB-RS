@@ -384,7 +384,7 @@ mod tests {
         ingest_record_batch(&context).await.unwrap();
 
         // The table should be registered in the Apache DataFusion catalog.
-        assert_table_exists(&context, TABLE_NAME).await;
+        assert!(context.table_exists(TABLE_NAME).unwrap());
     }
 
     #[tokio::test]
@@ -412,7 +412,7 @@ mod tests {
         let context = create_context(&temp_dir).await;
         context.register_tables().await.unwrap();
 
-        assert_table_exists(&context, TABLE_NAME).await;
+        assert!(context.table_exists(TABLE_NAME).unwrap());
     }
 
     #[tokio::test]
@@ -452,7 +452,7 @@ mod tests {
         context.drop_table(TABLE_NAME).await.unwrap();
 
         // The table should be deregistered from the Apache DataFusion session context.
-        assert!(context.check_table_does_not_exist(TABLE_NAME).await.is_ok());
+        assert!(!context.table_exists(TABLE_NAME).unwrap());
 
         // The table should be removed from the storage engine.
         assert_eq!(
@@ -643,61 +643,21 @@ mod tests {
         );
     }
 
-    // Tests for check_table_does_not_exist().
+    // Tests for table_exists().
     #[tokio::test]
-    async fn test_check_if_existing_table_exists() {
+    async fn test_table_exists() {
         let temp_dir = tempfile::tempdir().unwrap();
         let context = create_context_with_table(&temp_dir).await;
 
-        assert_table_exists(&context, TABLE_NAME).await;
+        assert!(context.table_exists(TABLE_NAME).unwrap());
     }
 
     #[tokio::test]
-    async fn test_check_if_non_existent_table_exists() {
+    async fn test_missing_table_exists() {
         let temp_dir = tempfile::tempdir().unwrap();
         let context = create_context(&temp_dir).await;
 
-        assert!(context.check_table_does_not_exist(TABLE_NAME).await.is_ok());
-    }
-
-    // Tests for schema_of_table_in_default_database_schema().
-    #[tokio::test]
-    async fn test_schema_of_table_in_default_database_schema() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context_with_table(&temp_dir).await;
-
-        let schema = context
-            .schema_of_table_in_default_database_schema(TABLE_NAME)
-            .await
-            .unwrap();
-
-        assert_eq!(schema, table::table_metadata().query_schema)
-    }
-
-    #[tokio::test]
-    async fn test_schema_of_missing_table_in_default_database_schema() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
-
-        let result = context
-            .schema_of_table_in_default_database_schema(MISSING_TABLE_NAME)
-            .await;
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            table_does_not_exist_error(MISSING_TABLE_NAME).to_string()
-        );
-    }
-
-    /// Assert that the table with `table_name` is registered in the Apache DataFusion catalog of
-    /// `context`.
-    async fn assert_table_exists(context: &Context, table_name: &str) {
-        let result = context.check_table_does_not_exist(table_name).await;
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!("Invalid Argument Error: Table with name '{table_name}' already exists.")
-        );
+        assert!(!context.table_exists(MISSING_TABLE_NAME).unwrap());
     }
 
     /// Ingest a batch of data into the table in the storage engine. If the data could not be
