@@ -670,22 +670,18 @@ mod tests {
         assert!(context.check_table_does_not_exist(TABLE_NAME).await.is_ok());
     }
 
+    // Tests for schema_of_table_in_default_database_schema().
     #[tokio::test]
     async fn test_schema_of_table_in_default_database_schema() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
-
-        context
-            .create_time_series_table(&table::time_series_table_metadata())
-            .await
-            .unwrap();
+        let context = create_context_with_table(&temp_dir).await;
 
         let schema = context
-            .schema_of_table_in_default_database_schema(TIME_SERIES_TABLE_NAME)
+            .schema_of_table_in_default_database_schema(TABLE_NAME)
             .await
             .unwrap();
 
-        assert_eq!(schema, table::time_series_table_metadata().schema)
+        assert_eq!(schema, table::table_metadata().query_schema)
     }
 
     #[tokio::test]
@@ -694,12 +690,15 @@ mod tests {
         let context = create_context(&temp_dir).await;
 
         let result = context
-            .schema_of_table_in_default_database_schema("missing_table")
+            .schema_of_table_in_default_database_schema(MISSING_TABLE_NAME)
             .await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            table_does_not_exist_error("missing_table").to_string()
+            table_does_not_exist_error(MISSING_TABLE_NAME).to_string()
+        );
+    }
+
     /// Assert that the table with `table_name` is registered in the Apache DataFusion catalog of
     /// `context`.
     async fn assert_table_exists(context: &Context, table_name: &str) {
