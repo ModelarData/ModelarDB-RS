@@ -163,7 +163,7 @@ impl Operations for DataFolder {
     /// [`ModelarDbEmbeddedError`] is returned.
     async fn schema(&mut self, table_name: &str) -> Result<Schema> {
         let table_metadata = registered_table_metadata(self, table_name).await?;
-        Ok((*table_metadata.query_schema).clone())
+        Ok(table_metadata.schema_with_column_metadata()?)
     }
 
     /// Writes the data in `data` to the table with the name in `table_name` after applying the
@@ -574,7 +574,13 @@ mod tests {
 
         let schema = data_folder.schema(TABLE_NAME).await.unwrap();
 
-        assert_eq!(schema, query_schema());
+        // The schema should include the error bound or generated expression of each column.
+        assert_eq!(
+            schema,
+            table::table_metadata()
+                .schema_with_column_metadata()
+                .unwrap()
+        );
     }
 
     #[tokio::test]
