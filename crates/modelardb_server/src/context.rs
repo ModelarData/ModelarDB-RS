@@ -530,70 +530,31 @@ mod tests {
         );
     }
 
+    // Tests for vacuum_table().
     #[tokio::test]
-    async fn test_vacuum_normal_table() {
+    async fn test_vacuum_table() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context_with_normal_table(&temp_dir).await;
+        let context = create_context_with_table(&temp_dir).await;
+        write_record_batch_to_local_data_folder(&context).await;
 
-        context.truncate_table(NORMAL_TABLE_NAME).await.unwrap();
+        context.truncate_table(TABLE_NAME).await.unwrap();
 
-        // The files should still exist on disk even though they are no longer active.
-        let table_path = format!(
-            "{}/tables/{}",
-            temp_dir.path().to_str().unwrap(),
-            NORMAL_TABLE_NAME
-        );
-        let files = std::fs::read_dir(&table_path).unwrap();
-        assert_eq!(files.count(), 2);
+        // The file should still exist on disk even though it is no longer active.
+        assert_eq!(table::files_in_table_folder(&temp_dir).len(), 2);
 
-        context
-            .vacuum_table(NORMAL_TABLE_NAME, Some(0))
-            .await
-            .unwrap();
+        context.vacuum_table(TABLE_NAME, Some(0)).await.unwrap();
 
         // Only the _delta_log folder should remain.
-        let files = std::fs::read_dir(&table_path).unwrap();
-        assert_eq!(files.count(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_vacuum_time_series_table() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context_with_time_series_table(&temp_dir).await;
-
-        context
-            .truncate_table(TIME_SERIES_TABLE_NAME)
-            .await
-            .unwrap();
-
-        // The files should still exist on disk even though they are no longer active.
-        let column_path = format!(
-            "{}/tables/{}/field_column=0/tag=tag",
-            temp_dir.path().to_str().unwrap(),
-            TIME_SERIES_TABLE_NAME
-        );
-        let files = std::fs::read_dir(&column_path).unwrap();
-        assert_eq!(files.count(), 1);
-
-        context
-            .vacuum_table(TIME_SERIES_TABLE_NAME, Some(0))
-            .await
-            .unwrap();
-
-        // No files should remain in the partition folder.
-        let files = std::fs::read_dir(&column_path).unwrap();
-        assert_eq!(files.count(), 0);
+        assert_eq!(table::files_in_table_folder(&temp_dir), vec!["_delta_log"]);
     }
 
     #[tokio::test]
     async fn test_vacuum_table_with_out_of_bounds_retention_period() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context_with_time_series_table(&temp_dir).await;
+        let context = create_context_with_table(&temp_dir).await;
 
         let retention_period = Some(MAX_RETENTION_PERIOD_IN_SECONDS + 1);
-        let result = context
-            .vacuum_table(TIME_SERIES_TABLE_NAME, retention_period)
-            .await;
+        let result = context.vacuum_table(TABLE_NAME, retention_period).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
@@ -609,11 +570,11 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let context = create_context(&temp_dir).await;
 
-        let result = context.vacuum_table("missing_table", None).await;
+        let result = context.vacuum_table(MISSING_TABLE_NAME, None).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            table_does_not_exist_error("missing_table").to_string()
+            table_does_not_exist_error(MISSING_TABLE_NAME).to_string()
         );
     }
 
