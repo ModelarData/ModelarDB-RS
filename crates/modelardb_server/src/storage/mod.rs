@@ -130,6 +130,22 @@ impl StorageEngine {
     pub(crate) async fn replay_write_ahead_log(&self) -> Result<()> {
         self.ingestion.replay_write_ahead_log().await
     }
+
+    /// Optimize the table with `table_name` as described in [`Maintenance::optimize_table()`].
+    pub(crate) async fn optimize_table(
+        &self,
+        table_name: &str,
+        maybe_target_size_in_bytes: Option<u64>,
+    ) -> Result<()> {
+        self.maintenance
+            .optimize_table(table_name, maybe_target_size_in_bytes)
+            .await
+    }
+
+    /// Transfer the data of all tables as described in [`Maintenance::transfer()`].
+    pub(crate) async fn transfer(&self) -> Result<()> {
+        self.maintenance.transfer().await
+    }
             .await?;
 
             Some(data_transfer)
