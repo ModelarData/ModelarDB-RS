@@ -233,29 +233,22 @@ impl Context {
             .await
     }
 
-    /// Lookup the [`TimeSeriesTableMetadata`] of the time series table with name `table_name` if it
-    /// exists. Specifically, the method returns:
-    /// * [`TimeSeriesTableMetadata`] if a time series table with the name `table_name` exists.
-    /// * [`None`] if a normal table with the name `table_name` exists.
-    /// * [`ModelarDbServerError`] if the default catalog, the default schema, a normal table with
-    ///   the name `table_name`, or a time series table with the name `table_name` does not exist.
-    pub async fn time_series_table_metadata_from_default_database_schema(
+    /// Return the [`TableMetadata`] of the table with the name `table_name` if it exists in the
+    /// default database schema. If the default catalog, the default schema, or the table does not
+    /// exist, [`ModelarDbServerError`] is returned.
+    pub async fn table_metadata_from_default_database_schema(
         &self,
         table_name: &str,
-    ) -> Result<Option<Arc<TimeSeriesTableMetadata>>> {
+    ) -> Result<Arc<TableMetadata>> {
         let database_schema = self.default_database_schema()?;
 
-        let maybe_time_series_table = database_schema
+        let table_provider = database_schema
             .table(table_name)
             .await?
             .ok_or_else(|| table_does_not_exist_error(table_name))?;
 
-        let maybe_time_series_table_metadata =
-            modelardb_storage::maybe_table_provider_to_time_series_table_metadata(
-                maybe_time_series_table,
-            );
-
-        Ok(maybe_time_series_table_metadata)
+        modelardb_storage::maybe_table_provider_to_table_metadata(table_provider)
+            .ok_or_else(|| table_does_not_exist_error(table_name))
     }
 
     /// Return [`ModelarDbServerError`] if a table named `table_name` exists in the default catalog.
