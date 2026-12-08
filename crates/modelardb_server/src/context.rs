@@ -578,99 +578,31 @@ mod tests {
         );
     }
 
+    // Tests for optimize_table().
     #[tokio::test]
-    async fn test_optimize_normal_table() {
+    async fn test_optimize_table() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context_with_normal_table(&temp_dir).await;
+        let context = create_context_with_table(&temp_dir).await;
 
-        // create_context_with_normal_table() writes one batch. Write three more so there are four
-        // separate commits, each producing a small file.
-        let local_data_folder = &context.data_folders.local_data_folder;
-        for _ in 0..3 {
-            local_data_folder
-                .write_record_batches(NORMAL_TABLE_NAME, vec![table::normal_table_record_batch()])
-                .await
-                .unwrap();
+        // Write four batches, so there are four separate commits, each producing a small file.
+        for _ in 0..4 {
+            write_record_batch_to_local_data_folder(&context).await;
         }
 
-        assert_eq!(active_file_count(&context, NORMAL_TABLE_NAME).await, 4);
+        assert_eq!(active_file_count(&context).await, 4);
 
-        context
-            .optimize_table(NORMAL_TABLE_NAME, None)
-            .await
-            .unwrap();
+        context.optimize_table(TABLE_NAME, None).await.unwrap();
 
         // The small files should be merged into a single active file.
-        assert_eq!(active_file_count(&context, NORMAL_TABLE_NAME).await, 1);
-    }
-
-    /// Create a [`Context`] with a normal table named `NORMAL_TABLE_NAME` and write data to it.
-    async fn create_context_with_normal_table(temp_dir: &TempDir) -> Arc<Context> {
-        let context = create_context(temp_dir).await;
-
-        context
-            .create_normal_table(NORMAL_TABLE_NAME, &table::normal_table_schema())
-            .await
-            .unwrap();
-
-        // Write data to the normal table.
-        let local_data_folder = &context.data_folders.local_data_folder;
-        local_data_folder
-            .write_record_batches(NORMAL_TABLE_NAME, vec![table::normal_table_record_batch()])
-            .await
-            .unwrap();
-
-        context
-    }
-
-    #[tokio::test]
-    async fn test_optimize_time_series_table() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context_with_time_series_table(&temp_dir).await;
-
-        // create_context_with_time_series_table() writes one batch. Write three more so there are
-        // four separate commits, each producing a small file.
-        let local_data_folder = &context.data_folders.local_data_folder;
-        for _ in 0..3 {
-            local_data_folder
-                .write_record_batches(
-                    TIME_SERIES_TABLE_NAME,
-                    vec![table::compressed_segments_record_batch()],
-                )
-                .await
-                .unwrap();
-        }
-
-        assert_eq!(active_file_count(&context, TIME_SERIES_TABLE_NAME).await, 4);
-
-        context
-            .optimize_table(TIME_SERIES_TABLE_NAME, None)
-            .await
-            .unwrap();
-
-        // The small files should be merged into a single active file.
-        assert_eq!(active_file_count(&context, TIME_SERIES_TABLE_NAME).await, 1);
-    }
-
-    async fn active_file_count(context: &Context, table_name: &str) -> usize {
-        let delta_table = context
-            .data_folders
-            .local_data_folder
-            .delta_table(table_name)
-            .await
-            .unwrap();
-
-        delta_table.get_file_uris().unwrap().count()
+        assert_eq!(active_file_count(&context).await, 1);
     }
 
     #[tokio::test]
     async fn test_optimize_table_with_zero_target_file_size() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context_with_time_series_table(&temp_dir).await;
+        let context = create_context_with_table(&temp_dir).await;
 
-        let result = context
-            .optimize_table(TIME_SERIES_TABLE_NAME, Some(0))
-            .await;
+        let result = context.optimize_table(TABLE_NAME, Some(0)).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
@@ -679,39 +611,16 @@ mod tests {
         );
     }
 
-    /// Create a [`Context`] with a time series table named `TIME_SERIES_TABLE_NAME` and write data
-    /// to it.
-    async fn create_context_with_time_series_table(temp_dir: &TempDir) -> Arc<Context> {
-        let context = create_context(temp_dir).await;
-
-        context
-            .create_time_series_table(&table::time_series_table_metadata())
-            .await
-            .unwrap();
-
-        // Write data to the time series table.
-        let local_data_folder = &context.data_folders.local_data_folder;
-        local_data_folder
-            .write_record_batches(
-                TIME_SERIES_TABLE_NAME,
-                vec![table::compressed_segments_record_batch()],
-            )
-            .await
-            .unwrap();
-
-        context
-    }
-
     #[tokio::test]
     async fn test_optimize_missing_table() {
         let temp_dir = tempfile::tempdir().unwrap();
         let context = create_context(&temp_dir).await;
 
-        let result = context.optimize_table("missing_table", None).await;
+        let result = context.optimize_table(MISSING_TABLE_NAME, None).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            table_does_not_exist_error("missing_table").to_string()
+            table_does_not_exist_error(MISSING_TABLE_NAME).to_string()
         );
     }
 
