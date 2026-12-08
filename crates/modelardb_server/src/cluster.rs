@@ -397,75 +397,39 @@ async fn validate_local_tables_exist_remotely(
     Ok(())
 }
 
-/// For each normal table in the remote data folder, if the table also exists in the local data
-/// folder, validate that the schemas are identical. If the schemas are not identical, return
-/// [`ModelarDbServerError`]. Return a vector containing the name and schema of each normal table
-/// that is in the remote data folder but not in the local data folder.
-async fn validate_normal_tables(
+/// For each table in the remote data folder, if the table also exists in the local data folder,
+/// validate that the metadata is identical. If the metadata is not identical, return
+/// [`ModelarDbServerError`]. Return a vector containing the metadata of each table that is in the
+/// remote data folder but not in the local data folder.
+async fn validate_tables(
     local_data_folder: &DataFolder,
     remote_data_folder: &DataFolder,
-) -> Result<Vec<(String, Arc<Schema>)>> {
-    let mut missing_normal_tables = vec![];
+) -> Result<Vec<TableMetadata>> {
+    let mut missing_tables = vec![];
 
-    let remote_normal_tables = remote_data_folder.normal_table_names().await?;
+    let remote_table_names = remote_data_folder.table_names().await?;
 
-    for table_name in remote_normal_tables {
-        let remote_schema = normal_table_schema(remote_data_folder, &table_name).await?;
-
-        if let Ok(local_schema) = normal_table_schema(local_data_folder, &table_name).await {
-            if remote_schema != local_schema {
-                return Err(ModelarDbServerError::InvalidState(format!(
-                    "The normal table '{table_name}' has a different schema in the local data \
-                    folder compared to the remote data folder.",
-                )));
-            }
-        } else {
-            missing_normal_tables.push((table_name, remote_schema));
-        }
-    }
-
-    Ok(missing_normal_tables)
-}
-
-/// Retrieve the schema of a normal table from the Delta Lake in the data folder. If the table does
-/// not exist, or the schema could not be retrieved, return [`ModelarDbServerError`].
-async fn normal_table_schema(data_folder: &DataFolder, table_name: &str) -> Result<Arc<Schema>> {
-    Ok(data_folder.table_provider(table_name).await?.schema())
-}
-
-/// For each time series table in the remote data folder, if the table also exists in the local
-/// data folder, validate that the metadata is identical. If the metadata is not identical, return
-/// [`ModelarDbServerError`]. Return a vector containing the metadata of each time series table
-/// that is in the remote data folder but not in the local data folder.
-async fn validate_time_series_tables(
-    local_data_folder: &DataFolder,
-    remote_data_folder: &DataFolder,
-) -> Result<Vec<TimeSeriesTableMetadata>> {
-    let mut missing_time_series_tables = vec![];
-
-    let remote_time_series_tables = remote_data_folder.time_series_table_names().await?;
-
-    for table_name in remote_time_series_tables {
+    for table_name in remote_table_names {
         let remote_metadata = remote_data_folder
-            .time_series_table_metadata_for_time_series_table(&table_name)
+            .table_metadata_for_table(&table_name)
             .await?;
 
         if let Ok(local_metadata) = local_data_folder
-            .time_series_table_metadata_for_time_series_table(&table_name)
+            .table_metadata_for_table(&table_name)
             .await
         {
             if remote_metadata != local_metadata {
                 return Err(ModelarDbServerError::InvalidState(format!(
-                    "The time series table '{table_name}' has different metadata in the local data \
-                    folder compared to the remote data folder.",
+                    "The table '{table_name}' has different metadata in the local data folder \
+                    compared to the remote data folder.",
                 )));
             }
         } else {
-            missing_time_series_tables.push(remote_metadata);
+            missing_tables.push(remote_metadata);
         }
     }
 
-    Ok(missing_time_series_tables)
+    Ok(missing_tables)
 }
 
 #[cfg(test)]
