@@ -653,26 +653,13 @@ mod tests {
         );
     }
 
+    // Tests for check_table_does_not_exist().
     #[tokio::test]
     async fn test_check_if_existing_table_exists() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
+        let context = create_context_with_table(&temp_dir).await;
 
-        context
-            .create_time_series_table(&table::time_series_table_metadata())
-            .await
-            .unwrap();
-
-        assert_check_table_does_not_exist_error(&context, TIME_SERIES_TABLE_NAME).await;
-    }
-
-    async fn assert_check_table_does_not_exist_error(context: &Arc<Context>, table_name: &str) {
-        let result = context.check_table_does_not_exist(table_name).await;
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!("Invalid Argument Error: Table with name '{table_name}' already exists.")
-        );
+        assert_table_exists(&context, TABLE_NAME).await;
     }
 
     #[tokio::test]
@@ -680,12 +667,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let context = create_context(&temp_dir).await;
 
-        assert!(
-            context
-                .check_table_does_not_exist(TIME_SERIES_TABLE_NAME)
-                .await
-                .is_ok()
-        );
+        assert!(context.check_table_does_not_exist(TABLE_NAME).await.is_ok());
     }
 
     #[tokio::test]
