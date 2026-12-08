@@ -251,5 +251,86 @@ impl StorageEngine {
             .set_vacuum_retention_period_in_seconds(new_value);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use clap::Parser;
+    use datafusion::arrow::compute;
+    use modelardb_test::table::{self, TABLE_NAME};
+    use modelardb_types::types::{Node, ServerMode};
+    use tempfile::TempDir;
+
+    use crate::ServerArgs;
+    use crate::cluster::ClusterMode;
+
+    /// Number of rows in the batches ingested by [`ingest_record_batch()`].
+    const ROW_COUNT: usize = 10;
+    /// Create a [`StorageEngine`] as described in [`create_storage_engine()`] and create the table
+    /// created by [`table::TABLE_SQL`] in its local data folder and in the [`StorageEngine`].
+    async fn create_storage_engine_with_table() -> (TempDir, Arc<StorageEngine>) {
+        let (temp_dir, storage_engine) = create_storage_engine().await;
+        let table_metadata = table::table_metadata();
+
+        storage_engine
+            .local_data_folder
+            .create_table(&table_metadata)
+            .await
+            .unwrap();
+
+        storage_engine
+            .create_table(Arc::new(table_metadata))
+            .await
+            .unwrap();
+
+        (temp_dir, storage_engine)
+    }
+
+    /// Create a [`StorageEngine`] with the default settings and a local data folder in a
+    /// [`TempDir`].
+    async fn create_storage_engine() -> (TempDir, Arc<StorageEngine>) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let local_data_folder = Arc::new(DataFolder::open_local(temp_dir.path()).await.unwrap());
+
+        let data_folders =
+            DataFolders::new(local_data_folder.clone(), None, local_data_folder.clone());
+
+        let server_args = ServerArgs::parse_from(["modelardbd", "edge", "data"]);
+        let node = Node::new("edge".to_owned(), ServerMode::Edge);
+        let configuration_manager = ConfigurationManager::try_new(
+            local_data_folder,
+            ClusterMode::SingleNode(node),
+            server_args,
+        )
+        .await
+        .unwrap();
+
+        let storage_engine = StorageEngine::try_new(&data_folders, &configuration_manager)
+            .await
+            .unwrap();
+
+        (temp_dir, storage_engine)
+    }
+
+    /// Ingest a batch with [`ROW_COUNT`] rows into the table created by [`table::TABLE_SQL`].
+    async fn ingest_record_batch(storage_engine: &StorageEngine) {
+        storage_engine
+            .ingest(TABLE_NAME, table::table_record_batch(ROW_COUNT))
+            .await
+            .unwrap();
+    }
+
+    /// Return the data in the table created by [`table::TABLE_SQL`] in the local data folder of
+    /// `storage_engine` as one batch, or [`None`] if the table is empty.
+    async fn read_record_batch(storage_engine: &StorageEngine) -> Option<RecordBatch> {
+        let (record_batches, _file_paths) = storage_engine
+            .local_data_folder
+            .read_record_batches_and_file_paths(TABLE_NAME)
+            .await
+            .unwrap();
+
+        let first_record_batch = record_batches.first()?;
+        Some(compute::concat_batches(&first_record_batch.schema(), &record_batches).unwrap())
     }
 }
