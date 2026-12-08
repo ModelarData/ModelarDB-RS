@@ -749,18 +749,17 @@ impl FlightService for FlightServiceHandler {
     /// following actions are supported:
     /// * `CreateTable`: Create the table given in the [`TableMetadata`](protocol::TableMetadata)
     /// protobuf message in the action body.
-    /// * `FlushMemory`: Flush all data that is currently in memory to disk. This compresses the
-    /// uncompressed data currently in memory and then flushes all compressed data in the storage
-    /// engine to disk.
+    /// * `FlushMemory`: Flush all data that is currently in memory to disk.
     /// * `FlushNode`: An extension of the `FlushMemory` action that first flushes all data that is
-    /// currently in memory to disk and then flushes all compressed data on disk to the remote
-    /// object store. Note that data is only transferred to the remote object store if one was
-    /// provided when starting the server.
-    /// * `KillNode`: An extension of the `FlushMemory` action that first flushes all data that is
-    /// currently in memory to disk, then removes the node from the cluster if necessary, and
-    /// finally kills the process that is running the server. Data is not transferred to the remote
-    /// object store. Use `FlushNode` first if that is required. Note that since the process is
-    /// killed, a conventional response cannot be returned.
+    /// currently in memory to disk and then transfers all data on disk to the remote object store.
+    /// Note that data is only transferred to the remote object store if one was provided when
+    /// starting the server.
+    /// * `KillNode`: An extension of the `FlushMemory` action that first stops the periodic
+    /// maintenance, rejects data ingested from then on, and flushes all data that is currently in
+    /// memory to disk, then removes the node from the cluster if necessary, and finally kills the
+    /// process that is running the server. Data is not transferred to the remote object store. Use
+    /// `FlushNode` first if that is required. Note that since the process is killed, a conventional
+    /// response cannot be returned.
     /// * `GetConfiguration`: Get the current server configuration. The value of each setting in the
     /// configuration is returned in a [`Configuration`](protocol::Configuration) protobuf message.
     /// * `UpdateConfiguration`: Update a single setting in the configuration. The setting to update
@@ -990,23 +989,22 @@ impl FlightService for FlightServiceHandler {
 
         let flush_memory_action = ActionType {
             r#type: "FlushMemory".to_owned(),
-            description: "Flush the uncompressed data to disk by compressing and saving the data."
-                .to_owned(),
+            description: "Flush the data in memory to disk.".to_owned(),
         };
 
         let flush_node_action = ActionType {
             r#type: "FlushNode".to_owned(),
-            description: "Flush uncompressed data to disk by compressing and saving the data and \
-                          transfer all compressed data to the remote object store."
+            description: "Flush the data in memory to disk and transfer all data on disk to the \
+                          remote object store."
                 .to_owned(),
         };
 
         let kill_node_action = ActionType {
             r#type: "KillNode".to_owned(),
-            description: "Flush uncompressed data to disk by compressing and saving the data, \
-                          remove the node from the cluster if necessary, and kill the process \
-                          running the server. Data is not transferred to the remote object store. \
-                          Use FlushNode first if that is required."
+            description: "Flush the data in memory to disk, remove the node from the cluster if \
+                          necessary, and kill the process running the server. Data is not \
+                          transferred to the remote object store. Use FlushNode first if that is \
+                          required."
                 .to_owned(),
         };
 
