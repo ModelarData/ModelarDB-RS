@@ -447,51 +447,30 @@ impl FlightServiceHandler {
         Ok(())
     }
 
-    /// While there is still more data to receive, ingest the data into the normal table.
-    async fn ingest_into_normal_table(
+    /// While there is still more data to receive, ingest the data into the table with
+    /// `table_metadata` in the storage engine. The data must have the stored schema of the table.
+    async fn ingest_into_table(
         &self,
-        table_name: &str,
-        schema: &Arc<Schema>,
+        table_metadata: &TableMetadata,
         flight_data_stream: &mut Streaming<FlightData>,
     ) -> StdResult<(), Status> {
         // Retrieve the data until the request does not contain any more data.
         while let Some(flight_data) = flight_data_stream.next().await {
-            let record_batch = flight_data_to_record_batch(&flight_data?, schema)?;
-            let storage_engine = self.context.storage_engine.write().await;
+            let record_batch =
+                flight_data_to_record_batch(&flight_data?, &table_metadata.stored_schema)?;
 
-            // Write record_batch to the normal table with table_name as a compressed Apache Parquet file.
-            storage_engine
-                .insert_record_batch(table_name, record_batch)
+            // Note that the storage engine returns when the data is stored in memory, which means
+            // the data could be lost if the system crashes right after ingesting the data and the
+            // write-ahead log is disabled.
+            self.context
+                .storage_engine
+                .ingest(&table_metadata.name, record_batch)
                 .await
                 .map_err(|error| {
                     Status::internal(format!(
-                        "Data could not be ingested into {table_name}: {error}"
+                        "Data could not be ingested into {}: {error}",
+                        table_metadata.name
                     ))
-                })?;
-        }
-
-        Ok(())
-    }
-
-    /// While there is still more data to receive, ingest the data into the storage engine.
-    async fn ingest_into_time_series_table(
-        &self,
-        time_series_table_metadata: Arc<TimeSeriesTableMetadata>,
-        flight_data_stream: &mut Streaming<FlightData>,
-    ) -> StdResult<(), Status> {
-        // Retrieve the data until the request does not contain any more data.
-        while let Some(flight_data) = flight_data_stream.next().await {
-            let data_points =
-                flight_data_to_record_batch(&flight_data?, &time_series_table_metadata.schema)?;
-            let mut storage_engine = self.context.storage_engine.write().await;
-
-            // Note that the storage engine returns when the data is stored in memory, which means
-            // the data could be lost if the system crashes right after ingesting the data.
-            storage_engine
-                .insert_data_points(time_series_table_metadata.clone(), data_points)
-                .await
-                .map_err(|error| {
-                    Status::internal(format!("Data could not be ingested: {error}"))
                 })?;
         }
 
