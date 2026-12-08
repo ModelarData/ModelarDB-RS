@@ -794,8 +794,6 @@ impl FlightService for FlightServiceHandler {
         } else if action.r#type == "FlushMemory" {
             self.context
                 .storage_engine
-                .write()
-                .await
                 .flush()
                 .await
                 .map_err(error_to_status_internal)?;
@@ -803,7 +801,7 @@ impl FlightService for FlightServiceHandler {
             // Confirm the data was flushed.
             Ok(Response::new(Box::pin(stream::empty())))
         } else if action.r#type == "FlushNode" {
-            let mut storage_engine = self.context.storage_engine.write().await;
+            let storage_engine = &self.context.storage_engine;
             storage_engine
                 .flush()
                 .await
@@ -816,11 +814,12 @@ impl FlightService for FlightServiceHandler {
             // Confirm the data was flushed.
             Ok(Response::new(Box::pin(stream::empty())))
         } else if action.r#type == "KillNode" {
+            // The storage engine is closed instead of only flushed, so the process is not killed in
+            // the middle of a transfer by the periodic maintenance, and no data is ingested after
+            // the data in memory is flushed.
             self.context
                 .storage_engine
-                .write()
-                .await
-                .flush()
+                .close()
                 .await
                 .map_err(error_to_status_internal)?;
 
@@ -855,7 +854,7 @@ impl FlightService for FlightServiceHandler {
             let maybe_new_value = update_configuration.new_value;
 
             let mut configuration_manager = self.context.configuration_manager.write().await;
-            let storage_engine = self.context.storage_engine.clone();
+            let storage_engine = &self.context.storage_engine;
 
             let invalid_null_error =
                 Status::invalid_argument(format!("New value for {setting} cannot be null."));
