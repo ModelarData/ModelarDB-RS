@@ -405,7 +405,7 @@ mod tests {
             .unwrap();
 
         // The table should be registered in the Apache DataFusion catalog.
-        assert_check_table_does_not_exist_error(&context, TABLE_NAME).await;
+        assert_table_exists(&context, TABLE_NAME).await;
     }
 
     #[tokio::test]
@@ -962,6 +962,14 @@ mod tests {
         assert_eq!(
             result.unwrap_err().to_string(),
             table_does_not_exist_error("missing_table").to_string()
+    /// Assert that the table with `table_name` is registered in the Apache DataFusion catalog of
+    /// `context`.
+    async fn assert_table_exists(context: &Context, table_name: &str) {
+        let result = context.check_table_does_not_exist(table_name).await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("Invalid Argument Error: Table with name '{table_name}' already exists.")
         );
     }
 
