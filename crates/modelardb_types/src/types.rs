@@ -24,10 +24,11 @@ use std::result::Result as StdResult;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use arrow::datatypes::{ArrowPrimitiveType, Schema};
+use arrow::datatypes::{ArrowPrimitiveType, Field, Schema};
 use clap::Args;
 use datafusion::common::{DFSchema, DataFusionError};
 use datafusion::logical_expr::Expr;
+use datafusion::sql::unparser::expr_to_sql;
 
 use crate::error::{ModelarDbTypesError, Result};
 
@@ -155,6 +156,48 @@ impl TableMetadata {
             query_schema_to_stored_schema,
             column_metadata,
         })
+    }
+
+    /// Return `query_schema` with the error bound or generated expression of each column added to
+    /// the metadata of its field, so they are included when the schema is shown to users. The
+    /// metadata is not part of `query_schema` since the data read from the table does not have it.
+    /// If a generated expression could not be converted to SQL, return [`ModelarDbTypesError`].
+    pub fn schema_with_column_metadata(&self) -> Result<Schema> {
+        let fields = self
+            .query_schema
+            .fields()
+            .iter()
+            .zip(&self.column_metadata)
+            .map(|(field, column_metadata)| {
+                let maybe_metadata = match column_metadata {
+                    ColumnMetadata::Stored(ErrorBound::Absolute(value)) => {
+                        Some(("Error Bound", value.to_string()))
+                    }
+                    ColumnMetadata::Stored(ErrorBound::Relative(percentage)) => {
+                        Some(("Error Bound", format!("{percentage}%")))
+                    }
+                    ColumnMetadata::Stored(ErrorBound::Lossless) => None,
+                    ColumnMetadata::Generated(generated_column) => Some((
+                        "Generated As",
+                        expr_to_sql(&generated_column.expr)?.to_string(),
+                    )),
+                };
+
+                let field = field.as_ref().clone();
+                if let Some((key, value)) = maybe_metadata {
+                    let mut metadata = field.metadata().clone();
+                    metadata.insert(key.to_owned(), value);
+                    Ok(field.with_metadata(metadata))
+                } else {
+                    Ok(field)
+                }
+            })
+            .collect::<Result<Vec<Field>>>()?;
+
+        Ok(Schema::new_with_metadata(
+            fields,
+            self.query_schema.metadata().clone(),
+        ))
     }
 }
 
