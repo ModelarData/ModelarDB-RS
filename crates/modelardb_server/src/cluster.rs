@@ -493,23 +493,15 @@ mod test {
         let data_folders = context.data_folders.clone();
 
         // Create tables in the local data folder that are not in the remote data folder.
-        create_normal_table(NORMAL_TABLE_NAME, "local", &data_folders.local_data_folder).await;
-
-        create_time_series_table(
-            TIME_SERIES_TABLE_NAME,
-            "local",
-            &data_folders.local_data_folder,
-        )
-        .await;
+        create_table("table_1", "column", &data_folders.local_data_folder).await;
+        create_table("table_2", "column", &data_folders.local_data_folder).await;
 
         let result = retrieve_and_create_tables(&context).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            format!(
-                "Invalid State Error: The following tables do not exist in the remote data folder: \
-                {NORMAL_TABLE_NAME}, {TIME_SERIES_TABLE_NAME}."
-            )
+            "Invalid State Error: The following tables do not exist in the remote data folder: \
+            table_2, table_1."
         );
     }
 
