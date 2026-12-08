@@ -589,8 +589,8 @@ impl FlightService for FlightServiceHandler {
     }
 
     /// Execute a SQL statement provided in UTF-8 and return the schema of the result followed by
-    /// the result itself. Currently, CREATE TABLE, CREATE TIME SERIES TABLE, EXPLAIN, INCLUDE,
-    /// SELECT, INSERT, TRUNCATE, DROP TABLE, VACUUM, and OPTIMIZE are supported.
+    /// the result itself. Currently, CREATE TABLE, EXPLAIN, INCLUDE, SELECT, INSERT, TRUNCATE, DROP
+    /// TABLE, VACUUM, and OPTIMIZE are supported.
     async fn do_get(
         &self,
         request: Request<Ticket>,
@@ -612,14 +612,8 @@ impl FlightService for FlightServiceHandler {
         info!("Executing SQL: '{}'.", sql);
 
         let sendable_record_batch_stream = match modelardb_statement {
-            ModelarDbStatement::CreateNormalTable { name, schema } => {
-                self.create_normal_table(&name, &schema, request.metadata())
-                    .await?;
-
-                Ok(empty_record_batch_stream())
-            }
-            ModelarDbStatement::CreateTimeSeriesTable(time_series_table_metadata) => {
-                self.create_time_series_table(&time_series_table_metadata, request.metadata())
+            ModelarDbStatement::CreateTable(table_metadata) => {
+                self.create_table(table_metadata, request.metadata())
                     .await?;
 
                 Ok(empty_record_batch_stream())
