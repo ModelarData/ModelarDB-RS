@@ -142,45 +142,11 @@ impl Context {
         Ok(())
     }
 
-    /// For each time series table in the local data folder, use the write-ahead log to replay any
-    /// data that was written to the storage engine but not compressed and saved to disk. Note that
-    /// this method should only be called before the storage engine starts ingesting data to avoid
-    /// replaying data that is currently in memory.
+    /// Use the write-ahead log to replay any data that was ingested into the storage engine but not
+    /// saved to disk. Note that this method should only be called before the storage engine starts
+    /// ingesting data to avoid replaying data that is currently in memory.
     pub(super) async fn replay_write_ahead_log(&self) -> Result<()> {
-        let configuration_manager = self.configuration_manager.read().await;
-        let write_ahead_log = match configuration_manager.wal_mode() {
-            WalMode::Enabled(write_ahead_log) => write_ahead_log.write().await,
-            WalMode::Disabled => {
-                warn!("WAL is disabled.");
-                return Ok(());
-            }
-        };
-
-        let local_data_folder = &self.data_folders.local_data_folder;
-        let mut storage_engine = self.storage_engine.write().await;
-
-        for metadata in local_data_folder.time_series_table_metadata().await? {
-            let unpersisted_batches =
-                write_ahead_log.unpersisted_batches_in_table_log(&metadata.name)?;
-
-            if !unpersisted_batches.is_empty() {
-                warn!(
-                    table = %metadata.name,
-                    batch_count = unpersisted_batches.len(),
-                    "Replaying unpersisted batches for time series table."
-                );
-            }
-
-            for (batch_id, batch) in unpersisted_batches {
-                storage_engine.insert_data_points_with_batch_id(
-                    metadata.clone(),
-                    batch,
-                    Some(batch_id),
-                )?;
-            }
-        }
-
-        Ok(())
+        self.storage_engine.replay_write_ahead_log().await
     }
 
     /// Drop the table with `table_name` if it exists. The table is deregistered from the Apache
