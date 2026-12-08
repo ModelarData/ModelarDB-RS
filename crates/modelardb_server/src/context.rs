@@ -19,7 +19,6 @@
 use std::path::Path as StdPath;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::Schema;
 use datafusion::catalog::SchemaProvider;
 use modelardb_types::flight::protocol;
 use modelardb_types::types::TableMetadata;
@@ -73,8 +72,12 @@ impl Context {
     /// engine, and register it with Apache DataFusion. If the table already exists or could not be
     /// created, [`ModelarDbServerError`] is returned.
     pub(crate) async fn create_table(&self, table_metadata: Arc<TableMetadata>) -> Result<()> {
-        self.check_table_does_not_exist(&table_metadata.name)
-            .await?;
+        let table_name = &table_metadata.name;
+        if self.table_exists(table_name)? {
+            return Err(ModelarDbServerError::InvalidArgument(format!(
+                "Table with name '{table_name}' already exists."
+            )));
+        }
 
         // Create an empty Delta Lake table and save the table metadata to the Delta Lake.
         self.data_folders
@@ -155,7 +158,7 @@ impl Context {
     pub async fn drop_table(&self, table_name: &str) -> Result<()> {
         // Deregistering the table from the Apache DataFusion session context does not require the
         // table to exist, so the table is checked first.
-        if self.check_table_does_not_exist(table_name).await.is_ok() {
+        if !self.table_exists(table_name)? {
             return Err(table_does_not_exist_error(table_name));
         }
 
@@ -181,7 +184,7 @@ impl Context {
     /// it could not be truncated, [`ModelarDbServerError`] is returned.
     pub async fn truncate_table(&self, table_name: &str) -> Result<()> {
         // Check if the table exists first to provide a consistent error message if it does not.
-        if self.check_table_does_not_exist(table_name).await.is_ok() {
+        if !self.table_exists(table_name)? {
             return Err(table_does_not_exist_error(table_name));
         }
 
@@ -199,7 +202,7 @@ impl Context {
         maybe_retention_period_in_seconds: Option<u64>,
     ) -> Result<()> {
         // Check if the table exists first to provide a consistent error message if it does not.
-        if self.check_table_does_not_exist(table_name).await.is_ok() {
+        if !self.table_exists(table_name)? {
             return Err(table_does_not_exist_error(table_name));
         }
 
@@ -224,7 +227,7 @@ impl Context {
         maybe_target_size_in_bytes: Option<u64>,
     ) -> Result<()> {
         // Check if the table exists first to provide a consistent error message if it does not.
-        if self.check_table_does_not_exist(table_name).await.is_ok() {
+        if !self.table_exists(table_name)? {
             return Err(table_does_not_exist_error(table_name));
         }
 
@@ -251,31 +254,11 @@ impl Context {
             .ok_or_else(|| table_does_not_exist_error(table_name))
     }
 
-    /// Return [`ModelarDbServerError`] if a table named `table_name` exists in the default catalog.
-    pub async fn check_table_does_not_exist(&self, table_name: &str) -> Result<()> {
-        let maybe_schema = self.schema_of_table_in_default_database_schema(table_name);
-        if maybe_schema.await.is_ok() {
-            return Err(ModelarDbServerError::InvalidArgument(format!(
-                "Table with name '{table_name}' already exists."
-            )));
-        }
-        Ok(())
-    }
-
-    /// Return the schema of `table_name` if the table exists in the default database schema,
-    /// otherwise a [`ModelarDbServerError`] indicating at what level the lookup failed is returned.
-    pub async fn schema_of_table_in_default_database_schema(
-        &self,
-        table_name: &str,
-    ) -> Result<Arc<Schema>> {
-        let database_schema = self.default_database_schema()?;
-
-        let table = database_schema
-            .table(table_name)
-            .await?
-            .ok_or_else(|| table_does_not_exist_error(table_name))?;
-
-        Ok(table.schema())
+    /// Return `true` if a table named `table_name` exists in the default database schema, otherwise
+    /// `false`. If the default catalog or the default schema does not exist, return
+    /// [`ModelarDbServerError`].
+    fn table_exists(&self, table_name: &str) -> Result<bool> {
+        Ok(self.default_database_schema()?.table_exist(table_name))
     }
 
     /// Return the default database schema if it exists, otherwise a [`ModelarDbServerError`]
