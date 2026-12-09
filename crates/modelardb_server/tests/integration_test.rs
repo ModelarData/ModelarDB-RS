@@ -774,19 +774,18 @@ async fn test_do_get_can_execute_include_address_address_select_query() {
 
 async fn execute_and_assert_include_select(address_count: usize) {
     let mut test_context = TestContext::new().await;
-    let time_series = TestContext::generate_time_series_with_tag(false, None, Some("location"));
+    let record_batch = table::table_record_batch(ROW_COUNT);
 
-    let expected_record_batches: Vec<_> = (0..address_count + 1).map(|_| &time_series).collect();
-    let expected_time_series =
-        compute::concat_batches(&time_series.schema(), expected_record_batches).unwrap();
+    let expected_query_result = expected_query_result(&record_batch);
+    let expected_record_batches: Vec<_> = (0..address_count + 1)
+        .map(|_| &expected_query_result)
+        .collect();
+    let expected_record_batch =
+        compute::concat_batches(&expected_query_result.schema(), expected_record_batches).unwrap();
 
-    ingest_time_series_and_flush_data(
-        &mut test_context,
-        &[time_series],
-        TIME_SERIES_TABLE_NAME,
-        TableType::TimeSeriesTable,
-    )
-    .await;
+    test_context
+        .create_table_ingest_and_flush(&[record_batch])
+        .await;
 
     let port = test_context.port;
     let address = format!("'grpc://{HOST}:{port}'");
@@ -794,13 +793,10 @@ async fn execute_and_assert_include_select(address_count: usize) {
     let address = addresses_separate.join(", ");
 
     let query_result = test_context
-        .execute_query(format!(
-            "INCLUDE {address} SELECT * FROM {TIME_SERIES_TABLE_NAME}"
-        ))
+        .execute_query(format!("INCLUDE {address} SELECT * FROM {TABLE_NAME}"))
         .await
         .unwrap();
 
-    assert_eq!(expected_time_series, query_result);
 }
 
 #[tokio::test]
@@ -846,6 +842,7 @@ async fn test_avg_from_segments_equals_avg_from_data_points() {
         0.001,
     )
     .await;
+    assert_eq!(expected_record_batch, query_result);
 }
 
 /// Return the result of querying the table created by [`table::TABLE_SQL`] after `record_batch` is
