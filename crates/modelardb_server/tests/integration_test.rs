@@ -15,32 +15,31 @@
 
 //! Integration tests for modelardb_server's Apache Arrow Flight endpoints.
 
+use std::collections::HashMap;
 use std::error::Error;
-use std::ops::Range;
 use std::process::Stdio;
+use std::slice;
 use std::str;
 use std::string::String;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
-use std::{iter, slice};
 
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::encode::{FlightDataEncoderBuilder, GRPC_TARGET_MAX_FLIGHT_SIZE_BYTES};
 use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::{Action, Criteria, FlightData, FlightDescriptor, PutResult, Ticket};
 use bytes::Bytes;
-use datafusion::arrow::array::{Array, Float64Array, StringArray, StringViewArray, UInt64Array};
-use datafusion::arrow::compute;
+use datafusion::arrow::array::{StringArray, UInt64Array};
+use datafusion::arrow::compute::{self, kernels::numeric};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit::Microsecond};
 use datafusion::arrow::ipc::convert;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::prelude::SessionConfig;
 use futures::{StreamExt, TryStreamExt, stream};
-use modelardb_test::table::{self, NORMAL_TABLE_NAME, TIME_SERIES_TABLE_NAME};
-use modelardb_test::{data_generation, system};
+use modelardb_test::system;
+use modelardb_test::table::{self, TABLE_NAME};
 use modelardb_types::flight::protocol;
-use modelardb_types::types::{ErrorBound, Node, ServerMode};
+use modelardb_types::types::{Node, ServerMode};
 use prost::Message;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -56,26 +55,14 @@ const HOST: &str = "127.0.0.1";
 /// Ports 9000 and 9001 are used by Silo and Ports 10000, 10001, and 10002 are used by Azurite.
 static PORT: AtomicU16 = AtomicU16::new(20_000);
 
-/// Number of times to try to create the client and kill child processes.
+/// Number of times to try to create the client.
 const ATTEMPTS: u8 = 10;
 
-/// Amount of time to sleep between each attempt to create the client and kill child processes.
+/// Amount of time to sleep between each attempt to create the client.
 const ATTEMPT_SLEEP_IN_SECONDS: Duration = Duration::from_secs(1);
 
-/// Length of time series generated for integration tests.
-const TIME_SERIES_TEST_LENGTH: usize = 5000;
-
-/// Minimum length of each segment in a time series generated for integration tests. The maximum
-/// length is `2 * SEGMENT_TEST_MINIMUM_LENGTH`.
-const SEGMENT_TEST_MINIMUM_LENGTH: usize = 50;
-
-/// The different types of tables used in the integration tests.
-enum TableType {
-    NormalTable,
-    TimeSeriesTable,
-    TimeSeriesTableNoTag,
-    TimeSeriesTableAsField,
-}
+/// Number of rows in the record batches ingested by the tests.
+const ROW_COUNT: usize = 5000;
 
 /// Handler to the server process and client for use by the tests. The local folder is deleted and
 /// the server process is killed when the struct is dropped.
@@ -104,7 +91,7 @@ impl TestContext {
     }
 
     /// Restart the server on a new port to avoid conflicts with the server process that is killed
-    /// and reconnect the client.
+    /// and reconnect the client. The server process is killed without flushing the data in memory.
     async fn restart_server(&mut self) {
         self.port = PORT.fetch_add(1, Ordering::Relaxed);
         self.server = Self::create_server(&self.temp_dir, self.port).await;
