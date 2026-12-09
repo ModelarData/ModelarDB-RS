@@ -554,22 +554,27 @@ async fn test_cannot_optimize_missing_table() {
 async fn test_can_get_schema() {
     let mut test_context = TestContext::new().await;
 
-    test_context
-        .create_table(TIME_SERIES_TABLE_NAME, TableType::TimeSeriesTable)
-        .await;
+    test_context.create_table(TABLE_NAME).await;
 
-    let schema = test_context.retrieve_schema(TIME_SERIES_TABLE_NAME).await;
+    let schema = test_context.retrieve_schema(TABLE_NAME).await;
 
+    // The error bound or generated expression of each column should be in the metadata of its field.
     assert_eq!(
         schema,
         Schema::new(vec![
-            Field::new("timestamp", DataType::Timestamp(Microsecond, None), false),
-            Field::new("field_one", DataType::Float32, false),
-            Field::new("field_two", DataType::Float32, false),
-            Field::new("field_three", DataType::Float32, false),
-            Field::new("field_four", DataType::Float32, false),
-            Field::new("field_five", DataType::Float32, false),
-            Field::new("tag", DataType::Utf8View, false)
+            Field::new("timestamp", DataType::Timestamp(Microsecond, None), true),
+            Field::new("lossless_value", DataType::Float32, true),
+            Field::new("absolute_value", DataType::Float32, true)
+                .with_metadata(HashMap::from([("Error Bound".to_owned(), "1".to_owned())])),
+            Field::new("generated_value", DataType::Float32, true).with_metadata(HashMap::from([
+                (
+                    "Generated As".to_owned(),
+                    "(absolute_value + relative_value)".to_owned()
+                )
+            ])),
+            Field::new("relative_value", DataType::Float32, true)
+                .with_metadata(HashMap::from([("Error Bound".to_owned(), "5%".to_owned())])),
+            Field::new("text_value", DataType::Utf8View, true)
         ])
     );
 }
