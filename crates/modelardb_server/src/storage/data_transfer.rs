@@ -79,9 +79,10 @@ impl DataTransfer {
     /// Transfer the data stored locally for the table with `table_name` to the remote data folder.
     /// Once transferred, the files containing the data are removed from the local data folder.
     /// Data written to the table during the transfer is not removed. Returns [`Ok`] if the data was
-    /// transferred successfully, otherwise [`ModelarDbServerError`](crate::error::ModelarDbServerError).
-    /// Note that if the files could not be removed after the data was written to the remote data
-    /// folder, the data is transferred again by the next transfer.
+    /// transferred successfully, otherwise
+    /// [`ModelarDbServerError`](crate::error::ModelarDbServerError). Note that if the files could
+    /// not be removed after the data was written to the remote data folder, the data is transferred
+    /// again by the next transfer.
     pub(super) async fn transfer_table(&self, table_name: &str) -> Result<()> {
         let (record_batches, file_paths) = self
             .local_data_folder

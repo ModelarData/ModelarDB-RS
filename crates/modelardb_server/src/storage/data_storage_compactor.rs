@@ -85,8 +85,8 @@ impl DataStorageCompactor {
     }
 
     /// Compact the table with `table_name` by merging its small files into files of approximately
-    /// `optimize_target_file_size_in_bytes` bytes and vacuuming the files left behind. Note that the
-    /// vacuum can physically delete files that an in-progress query is still scanning if
+    /// `optimize_target_file_size_in_bytes` bytes and vacuuming the files left behind. Note that
+    /// the vacuum can physically delete files that an in-progress query is still scanning if
     /// `vacuum_retention_period_in_seconds` is very low. Returns [`Ok`] if the table was compacted
     /// successfully, otherwise [`ModelarDbServerError`](crate::error::ModelarDbServerError).
     async fn compact_table(
@@ -186,7 +186,10 @@ mod tests {
             .unwrap();
 
         // No files should be merged since the small files do not reach the target together.
-        assert_eq!(table::files_in_table_folder(&temp_dir).len(), BATCH_COUNT + 1);
+        assert_eq!(
+            table::files_in_table_folder(&temp_dir).len(),
+            BATCH_COUNT + 1
+        );
     }
 
     #[tokio::test]
@@ -203,7 +206,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(table::files_in_table_folder(&temp_dir).len(), BATCH_COUNT + 1);
+        assert_eq!(
+            table::files_in_table_folder(&temp_dir).len(),
+            BATCH_COUNT + 1
+        );
     }
 
     // Tests for the settings.

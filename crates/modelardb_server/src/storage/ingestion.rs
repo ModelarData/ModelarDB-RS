@@ -243,7 +243,8 @@ impl Ingestion {
         record_batch: &RecordBatch,
     ) -> Result<Option<u64>> {
         if let Some(write_ahead_log) = &self.maybe_write_ahead_log {
-            // A read lock is used since the table log is locked internally before it is appended to.
+            // A read lock is used since the table log is locked internally before it is appended
+            // to.
             let batch_id = write_ahead_log
                 .read()
                 .await

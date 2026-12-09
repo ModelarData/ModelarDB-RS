@@ -558,7 +558,8 @@ async fn test_can_get_schema() {
 
     let schema = test_context.retrieve_schema(TABLE_NAME).await;
 
-    // The error bound or generated expression of each column should be in the metadata of its field.
+    // The error bound or generated expression of each column should be in the metadata of its
+    // field.
     assert_eq!(
         schema,
         Schema::new(vec![
