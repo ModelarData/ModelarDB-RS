@@ -501,23 +501,22 @@ async fn test_cannot_vacuum_missing_table() {
 }
 
 #[tokio::test]
-async fn test_can_optimize_normal_table() {
+async fn test_can_optimize_table() {
     let mut test_context = TestContext::new().await;
 
-    let time_series = TestContext::generate_time_series_with_tag(false, None, Some("location"));
-    ingest_time_series_and_flush_data(
+    let record_batch = table::table_record_batch(ROW_COUNT);
+    ingest_record_batches_and_flush_data(
         &mut test_context,
-        slice::from_ref(&time_series),
-        NORMAL_TABLE_NAME,
-        TableType::NormalTable,
+        slice::from_ref(&record_batch),
+        TABLE_NAME,
     )
     .await;
 
-    // ingest_time_series_and_flush_data() writes one file. Ingest and flush three more times so
+    // ingest_record_batches_and_flush_data() writes one file. Ingest and flush three more times, so
     // there are four small files to merge.
     for _ in 0..3 {
         test_context
-            .send_time_series_to_server(NORMAL_TABLE_NAME, slice::from_ref(&time_series))
+            .send_record_batches_to_server(TABLE_NAME, slice::from_ref(&record_batch))
             .await
             .unwrap();
 
@@ -527,21 +526,18 @@ async fn test_can_optimize_normal_table() {
     let table_path = format!(
         "{}/tables/{}",
         test_context.temp_dir.path().to_str().unwrap(),
-        NORMAL_TABLE_NAME
+        TABLE_NAME
     );
 
     // Four data files plus the _delta_log folder.
     let files = std::fs::read_dir(&table_path).unwrap();
     assert_eq!(files.count(), 5);
 
-    test_context
-        .optimize_table(NORMAL_TABLE_NAME, None)
-        .await
-        .unwrap();
+    test_context.optimize_table(TABLE_NAME, None).await.unwrap();
 
     // Vacuum to remove the stale files.
     test_context
-        .vacuum_table(NORMAL_TABLE_NAME, Some(0))
+        .vacuum_table(TABLE_NAME, Some(0))
         .await
         .unwrap();
 
@@ -551,63 +547,14 @@ async fn test_can_optimize_normal_table() {
 }
 
 #[tokio::test]
-async fn test_can_optimize_time_series_table() {
-    let mut test_context = TestContext::new().await;
-
-    let time_series = TestContext::generate_time_series_with_tag(false, None, Some("location"));
-    ingest_time_series_and_flush_data(
-        &mut test_context,
-        slice::from_ref(&time_series),
-        TIME_SERIES_TABLE_NAME,
-        TableType::TimeSeriesTable,
-    )
-    .await;
-
-    // ingest_time_series_and_flush_data() writes one file per partition. Ingest and flush three
-    // more times so each partition has four small files to merge.
-    for _ in 0..3 {
-        test_context
-            .send_time_series_to_server(TIME_SERIES_TABLE_NAME, slice::from_ref(&time_series))
-            .await
-            .unwrap();
-
-        test_context.flush_data_to_disk().await;
-    }
-
-    let partition_path = format!(
-        "{}/tables/{}/field_column=1/tag=location",
-        test_context.temp_dir.path().to_str().unwrap(),
-        TIME_SERIES_TABLE_NAME
-    );
-
-    let files = std::fs::read_dir(&partition_path).unwrap();
-    assert_eq!(files.count(), 4);
-
-    test_context
-        .optimize_table(TIME_SERIES_TABLE_NAME, None)
-        .await
-        .unwrap();
-
-    // Vacuum to remove the stale files.
-    test_context
-        .vacuum_table(TIME_SERIES_TABLE_NAME, Some(0))
-        .await
-        .unwrap();
-
-    // The four files in the partition should be merged into a single active file.
-    let files = std::fs::read_dir(&partition_path).unwrap();
-    assert_eq!(files.count(), 1);
-}
-
-#[tokio::test]
 async fn test_cannot_optimize_missing_table() {
     let mut test_context = TestContext::new().await;
 
-    let response = test_context.optimize_table(NORMAL_TABLE_NAME, None).await;
+    let response = test_context.optimize_table(TABLE_NAME, None).await;
 
     assert_eq!(
         response.err().unwrap().message(),
-        format!("Invalid Argument Error: Table with name '{NORMAL_TABLE_NAME}' does not exist.")
+        format!("Invalid Argument Error: Table with name '{TABLE_NAME}' does not exist.")
     );
 }
 
