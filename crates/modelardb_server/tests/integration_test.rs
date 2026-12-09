@@ -833,15 +833,11 @@ async fn test_can_get_configuration() {
 
     assert_eq!(
         configuration.ingested_reserved_memory_in_bytes,
-        system::percentage_of_total_memory(10.0)
+        system::percentage_of_total_memory(50.0)
     );
     assert_eq!(
-        configuration.uncompressed_reserved_memory_in_bytes,
-        system::percentage_of_total_memory(10.0)
-    );
-    assert_eq!(
-        configuration.compressed_reserved_memory_in_bytes,
-        system::percentage_of_total_memory(30.0)
+        configuration.buffer_size_threshold_in_bytes,
+        64 * 1024 * 1024
     );
     assert_eq!(
         configuration.transfer_batch_size_in_bytes,
@@ -859,9 +855,6 @@ async fn test_can_get_configuration() {
         configuration.vacuum_retention_period_in_seconds,
         60 * 60 * 24 * 7
     );
-    assert_eq!(configuration.ingestion_threads, 1);
-    assert_eq!(configuration.compression_threads, 1);
-    assert_eq!(configuration.writer_threads, 1);
     assert!(configuration.wal_enabled);
 }
 
