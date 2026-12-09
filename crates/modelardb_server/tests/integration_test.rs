@@ -475,14 +475,9 @@ async fn test_can_vacuum_table() {
 
     test_context.truncate_table(TABLE_NAME).await.unwrap();
 
-    // The files should still exist on disk even though they are no longer active.
-    let table_path = format!(
-        "{}/tables/{}",
-        test_context.temp_dir.path().to_str().unwrap(),
-        TABLE_NAME
-    );
-    let files = std::fs::read_dir(&table_path).unwrap();
-    assert_eq!(files.count(), 2);
+    // The file should still exist on disk even though it is no longer active.
+    let files = table::files_in_table_folder(&test_context.temp_dir);
+    assert_eq!(files.len(), 2);
 
     test_context
         .vacuum_table(TABLE_NAME, Some(0))
@@ -490,8 +485,8 @@ async fn test_can_vacuum_table() {
         .unwrap();
 
     // Only the _delta_log folder should remain.
-    let files = std::fs::read_dir(&table_path).unwrap();
-    assert_eq!(files.count(), 1);
+    let files = table::files_in_table_folder(&test_context.temp_dir);
+    assert_eq!(files, vec!["_delta_log"]);
 }
 
 #[tokio::test]
@@ -526,15 +521,9 @@ async fn test_can_optimize_table() {
         test_context.flush_data_to_disk().await;
     }
 
-    let table_path = format!(
-        "{}/tables/{}",
-        test_context.temp_dir.path().to_str().unwrap(),
-        TABLE_NAME
-    );
-
     // Four data files plus the _delta_log folder.
-    let files = std::fs::read_dir(&table_path).unwrap();
-    assert_eq!(files.count(), 5);
+    let files = table::files_in_table_folder(&test_context.temp_dir);
+    assert_eq!(files.len(), 5);
 
     test_context.optimize_table(TABLE_NAME, None).await.unwrap();
 
@@ -545,8 +534,8 @@ async fn test_can_optimize_table() {
         .unwrap();
 
     // The active file plus the _delta_log folder should remain.
-    let files = std::fs::read_dir(&table_path).unwrap();
-    assert_eq!(files.count(), 2);
+    let files = table::files_in_table_folder(&test_context.temp_dir);
+    assert_eq!(files.len(), 2);
 }
 
 #[tokio::test]
