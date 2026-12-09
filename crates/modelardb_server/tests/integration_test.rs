@@ -224,19 +224,18 @@ impl TestContext {
         self.client.do_get(ticket).await
     }
 
-
-    /// Send `time_series` to the server through the `do_put()` method to be inserted into
+    /// Send `record_batches` to the server through the `do_put()` method to be ingested into
     /// `table_name`.
-    async fn send_time_series_to_server(
+    async fn send_record_batches_to_server(
         &mut self,
         table_name: &str,
-        time_series: &[RecordBatch],
+        record_batches: &[RecordBatch],
     ) -> Result<Response<Streaming<PutResult>>, Status> {
         let flight_descriptor = FlightDescriptor::new_path(vec![table_name.to_owned()]);
 
         let flight_data_stream = FlightDataEncoderBuilder::new()
             .with_flight_descriptor(Some(flight_descriptor))
-            .build(stream::iter(time_series.to_vec()).map(Ok))
+            .build(stream::iter(record_batches.to_vec()).map(Ok))
             .map(|maybe_flight_data| maybe_flight_data.unwrap());
 
         self.client.do_put(flight_data_stream).await
@@ -282,7 +281,7 @@ impl TestContext {
         let request = Request::new(criteria);
 
         let mut stream = self.client.list_flights(request).await?.into_inner();
-        let flights = stream.message().await?.ok_or("No time series received.")?;
+        let flights = stream.message().await?.ok_or("No tables received.")?;
 
         let mut table_names = vec![];
         if let Some(fd) = flights.flight_descriptor {
