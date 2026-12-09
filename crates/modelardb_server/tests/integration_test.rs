@@ -634,20 +634,20 @@ async fn test_do_put_can_ingest_data() {
 }
 
 #[tokio::test]
-async fn test_insert_can_ingest_time_series_with_tags() {
+async fn test_insert_can_ingest_data() {
     let mut test_context = TestContext::new().await;
-    test_context
-        .create_table(TIME_SERIES_TABLE_NAME, TableType::TimeSeriesTable)
-        .await;
+    test_context.create_table(TABLE_NAME).await;
 
+    // The generated column is left out since it is computed from the stored columns.
     let insert_result = test_context
         .execute_query(format!(
-            "INSERT INTO {TIME_SERIES_TABLE_NAME} VALUES\
-             ('2020-01-01 13:00:00', 1, 2, 3, 4, 5, 'Aalborg'),\
-             ('2020-01-01 13:00:01', 1, 2, 3, 4, 5, 'Aalborg'),\
-             ('2020-01-01 13:00:02', 1, 2, 3, 4, 5, 'Aalborg'),\
-             ('2020-01-01 13:00:03', 1, 2, 3, 4, 5, 'Aalborg'),\
-             ('2020-01-01 13:00:04', 1, 2, 3, 4, 5, 'Aalborg')"
+            "INSERT INTO {TABLE_NAME} \
+             (timestamp, lossless_value, absolute_value, relative_value, text_value) VALUES\
+             ('2020-01-01 13:00:00', 1, 2, 3, 'text'),\
+             ('2020-01-01 13:00:01', 1, 2, 3, 'text'),\
+             ('2020-01-01 13:00:02', 1, 2, 3, 'text'),\
+             ('2020-01-01 13:00:03', 1, 2, 3, 'text'),\
+             ('2020-01-01 13:00:04', 1, 2, 3, 'text')"
         ))
         .await
         .unwrap();
@@ -655,7 +655,7 @@ async fn test_insert_can_ingest_time_series_with_tags() {
 
     test_context.flush_data_to_disk().await;
     let query_result = test_context
-        .execute_query(format!("SELECT * FROM {TIME_SERIES_TABLE_NAME}"))
+        .execute_query(format!("SELECT * FROM {TABLE_NAME}"))
         .await
         .unwrap();
 
