@@ -886,13 +886,13 @@ async fn test_can_update_configuration() {
 }
 
 #[tokio::test]
+async fn test_cannot_update_transfer_batch_size_in_bytes() {
     let mut test_context = TestContext::new().await;
 
-#[tokio::test]
-async fn test_cannot_update_transfer_batch_size_in_bytes() {
     // It is only possible to test that this fails since we cannot start the server with a
     // remote data folder.
     update_configuration_and_assert_error(
+        &mut test_context,
         protocol::update_configuration::Setting::TransferBatchSizeInBytes as i32,
         Some(1),
         "Invalid State Error: Storage engine is not configured to transfer data.",
@@ -902,7 +902,10 @@ async fn test_cannot_update_transfer_batch_size_in_bytes() {
 
 #[tokio::test]
 async fn test_cannot_update_non_updatable_setting() {
+    let mut test_context = TestContext::new().await;
+
     update_configuration_and_assert_error(
+        &mut test_context,
         999,
         Some(1),
         "999 is not an updatable setting in the server configuration.",
@@ -912,15 +915,17 @@ async fn test_cannot_update_non_updatable_setting() {
 
 #[tokio::test]
 async fn test_cannot_update_non_nullable_setting_with_null_value() {
+    let mut test_context = TestContext::new().await;
+
     for setting in [
         protocol::update_configuration::Setting::IngestedReservedMemoryInBytes as i32,
-        protocol::update_configuration::Setting::UncompressedReservedMemoryInBytes as i32,
-        protocol::update_configuration::Setting::CompressedReservedMemoryInBytes as i32,
+        protocol::update_configuration::Setting::BufferSizeThresholdInBytes as i32,
         protocol::update_configuration::Setting::SegmentSizeThresholdInBytes as i32,
         protocol::update_configuration::Setting::OptimizeTargetFileSizeInBytes as i32,
         protocol::update_configuration::Setting::VacuumRetentionPeriodInSeconds as i32,
     ] {
         update_configuration_and_assert_error(
+            &mut test_context,
             setting,
             None,
             format!("New value for {setting} cannot be null.").as_str(),
@@ -929,8 +934,12 @@ async fn test_cannot_update_non_nullable_setting_with_null_value() {
     }
 }
 
-async fn update_configuration_and_assert_error(setting: i32, new_value: Option<u64>, error: &str) {
-    let mut test_context = TestContext::new().await;
+async fn update_configuration_and_assert_error(
+    test_context: &mut TestContext,
+    setting: i32,
+    new_value: Option<u64>,
+    error: &str,
+) {
     let response = test_context.update_configuration(setting, new_value).await;
 
     assert_eq!(response.err().unwrap().message(), error);
