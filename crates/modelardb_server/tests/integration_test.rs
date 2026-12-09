@@ -414,56 +414,32 @@ async fn test_cannot_drop_missing_table() {
 }
 
 #[tokio::test]
-async fn test_can_truncate_normal_table() {
+async fn test_can_truncate_table() {
     let mut test_context = TestContext::new().await;
-    let time_series = TestContext::generate_time_series_with_tag(false, None, Some("location"));
+    let record_batch = table::table_record_batch(ROW_COUNT);
 
-    ingest_time_series_and_flush_data(
+    ingest_record_batches_and_flush_data(
         &mut test_context,
-        slice::from_ref(&time_series),
-        NORMAL_TABLE_NAME,
-        TableType::NormalTable,
+        slice::from_ref(&record_batch),
+        TABLE_NAME,
     )
     .await;
 
+    // The data in memory should also be deleted by the truncate.
     test_context
-        .truncate_table(NORMAL_TABLE_NAME)
+        .send_record_batches_to_server(TABLE_NAME, slice::from_ref(&record_batch))
         .await
         .unwrap();
+
+    test_context.truncate_table(TABLE_NAME).await.unwrap();
+    test_context.flush_data_to_disk().await;
 
     let query_result = test_context
-        .execute_query(format!("SELECT * FROM {NORMAL_TABLE_NAME}"))
+        .execute_query(format!("SELECT * FROM {TABLE_NAME}"))
         .await
         .unwrap();
 
-    // The normal table should be empty after truncating it.
-    assert_eq!(query_result.num_rows(), 0);
-}
-
-#[tokio::test]
-async fn test_can_truncate_time_series_table() {
-    let mut test_context = TestContext::new().await;
-    let time_series = TestContext::generate_time_series_with_tag(false, None, Some("location"));
-
-    ingest_time_series_and_flush_data(
-        &mut test_context,
-        slice::from_ref(&time_series),
-        TIME_SERIES_TABLE_NAME,
-        TableType::TimeSeriesTable,
-    )
-    .await;
-
-    test_context
-        .truncate_table(TIME_SERIES_TABLE_NAME)
-        .await
-        .unwrap();
-
-    let query_result = test_context
-        .execute_query(format!("SELECT * FROM {TIME_SERIES_TABLE_NAME}"))
-        .await
-        .unwrap();
-
-    // The time series table should be empty after truncating it.
+    // The table should be empty after truncating it.
     assert_eq!(query_result.num_rows(), 0);
 }
 
@@ -471,11 +447,11 @@ async fn test_can_truncate_time_series_table() {
 async fn test_cannot_truncate_missing_table() {
     let mut test_context = TestContext::new().await;
 
-    let response = test_context.truncate_table(NORMAL_TABLE_NAME).await;
+    let response = test_context.truncate_table(TABLE_NAME).await;
 
     assert_eq!(
         response.err().unwrap().message(),
-        format!("Invalid Argument Error: Table with name '{NORMAL_TABLE_NAME}' does not exist.")
+        format!("Invalid Argument Error: Table with name '{TABLE_NAME}' does not exist.")
     );
 }
 
