@@ -399,8 +399,10 @@ mod tests {
             "Delta Lake Error: Data does not match the schema or partitions of the table: \
              Unexpected Arrow schema: got: Field { \"timestamp\": nullable Timestamp(µs) }, \
              expected: Field { \"timestamp\": nullable Timestamp(µs) }, \
+             Field { \"lossless_value\": nullable Float32 }, \
              Field { \"absolute_value\": nullable Float32 }, \
-             Field { \"relative_value\": nullable Float32 }"
+             Field { \"relative_value\": nullable Float32 }, \
+             Field { \"text_value\": nullable Utf8View }"
         );
 
         // The valid record batch should be rolled back, so no files are left and nothing is

@@ -1124,7 +1124,7 @@ mod tests {
             **batch.column(1),
             StringViewArray::from(vec!["absolute_value", "generated_value", "relative_value"])
         );
-        assert_eq!(**batch.column(2), Int32Array::from(vec![1, 2, 3]));
+        assert_eq!(**batch.column(2), Int32Array::from(vec![2, 3, 4]));
         assert_eq!(
             **batch.column(3),
             Float32Array::from(vec![Some(1.0), None, Some(5.0)])

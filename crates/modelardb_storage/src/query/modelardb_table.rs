@@ -357,8 +357,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(result.num_columns(), 4);
-        assert_eq!(float32_values(&result, 2), vec![0.0, 2.0, 4.0, 6.0, 8.0]);
+        assert_eq!(result.num_columns(), 6);
+        assert_eq!(float32_values(&result, 3), vec![0.0, 2.0, 4.0, 6.0, 8.0]);
     }
 
     #[tokio::test]
@@ -395,8 +395,8 @@ mod tests {
     #[tokio::test]
     async fn test_scan_constant_generated_column() {
         let (_temp_dir, data_folder) = create_data_folder_with_table_from_sql(
-            "CREATE TABLE test_table(timestamp TIMESTAMP, absolute_value REAL, relative_value REAL, \
-             constant_value REAL AS (1.5))",
+            "CREATE TABLE test_table(timestamp TIMESTAMP, lossless_value REAL, absolute_value REAL, \
+             relative_value REAL, text_value TEXT, constant_value REAL AS (1.5))",
         )
             .await;
 
@@ -414,8 +414,8 @@ mod tests {
     async fn test_scan_generated_column_with_expression_of_another_type() {
         // absolute_value + 1.0 is computed as Float64 since 1.0 is a Float64 literal.
         let (_temp_dir, data_folder) = create_data_folder_with_table_from_sql(
-            "CREATE TABLE test_table(timestamp TIMESTAMP, absolute_value REAL, relative_value REAL, \
-             generated_value REAL AS (absolute_value + 1.0))",
+            "CREATE TABLE test_table(timestamp TIMESTAMP, lossless_value REAL, absolute_value REAL, \
+             relative_value REAL, text_value TEXT, generated_value REAL AS (absolute_value + 1.0))",
         )
             .await;
 

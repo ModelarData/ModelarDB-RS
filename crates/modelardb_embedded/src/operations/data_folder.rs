@@ -360,6 +360,7 @@ fn schemas_are_compatible(source_schema: &Schema, target_schema: &Schema) -> boo
 mod tests {
     use super::*;
 
+    use arrow::array::StringViewArray;
     use arrow::compute::kernels::numeric;
     use arrow::datatypes::{ArrowPrimitiveType, DataType, Field};
     use modelardb_test::table::{self, TABLE_NAME, files_in_table_folder};
@@ -501,8 +502,8 @@ mod tests {
         assert_eq!(
             result.unwrap_err().to_string(),
             "ModelarDB Storage Error: DataFusion Error: Schema error: No field named missing_value. \
-             Did you mean 'absolute_value'?\nValid fields are timestamp, absolute_value, \
-             generated_value, relative_value."
+             Did you mean 'lossless_value'?\nValid fields are timestamp, lossless_value, \
+             absolute_value, generated_value, relative_value, text_value."
         );
     }
 
@@ -676,7 +677,7 @@ mod tests {
 
         // The swapped columns have the type but different names.
         let stored_record_batch = stored_record_batch();
-        let swapped_record_batch = stored_record_batch.project(&[0, 2, 1]).unwrap();
+        let swapped_record_batch = stored_record_batch.project(&[0, 2, 1, 3, 4]).unwrap();
         let result = data_folder.write(TABLE_NAME, swapped_record_batch).await;
 
         assert_eq!(
@@ -717,15 +718,17 @@ mod tests {
         // applied to them.
         let stored_columns = apply_error_bounds(stored_record_batch());
         let generated_values =
-            numeric::add(stored_columns.column(1), stored_columns.column(2)).unwrap();
+            numeric::add(stored_columns.column(2), stored_columns.column(3)).unwrap();
 
         let expected_result = RecordBatch::try_new(
             Arc::new(query_schema()),
             vec![
                 stored_columns.column(0).clone(),
                 stored_columns.column(1).clone(),
-                generated_values,
                 stored_columns.column(2).clone(),
+                generated_values,
+                stored_columns.column(3).clone(),
+                stored_columns.column(4).clone(),
             ],
         )
         .unwrap();
@@ -1151,6 +1154,8 @@ mod tests {
                 Arc::new(TimestampArray::from(vec![0, 1, 2])),
                 Arc::new(ValueArray::from(VALUES.to_vec())),
                 Arc::new(ValueArray::from(VALUES.to_vec())),
+                Arc::new(ValueArray::from(VALUES.to_vec())),
+                Arc::new(StringViewArray::from(vec!["0", "1", "2"])),
             ],
         )
         .unwrap()
@@ -1177,7 +1182,10 @@ mod tests {
     }
 
     fn stored_columns_sql(table_name: &str) -> String {
-        format!("SELECT timestamp, absolute_value, relative_value FROM {table_name}")
+        format!(
+            "SELECT timestamp, lossless_value, absolute_value, relative_value, text_value \
+             FROM {table_name}"
+        )
     }
 
     async fn read_stored_columns(data_folder: &mut DataFolder, table_name: &str) -> RecordBatch {
