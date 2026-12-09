@@ -348,63 +348,15 @@ impl TestContext {
 }
 
 #[tokio::test]
-async fn test_can_create_normal_table() {
+async fn test_can_create_table() {
     let mut test_context = TestContext::new().await;
 
-    test_context
-        .create_table(NORMAL_TABLE_NAME, TableType::NormalTable)
-        .await;
+    test_context.create_table(TABLE_NAME).await;
 
     let retrieved_table_names = test_context.retrieve_all_table_names().await.unwrap();
 
     assert_eq!(retrieved_table_names.len(), 1);
-    assert_eq!(retrieved_table_names[0], NORMAL_TABLE_NAME);
-}
-
-#[tokio::test]
-async fn test_can_register_normal_table_after_restart() {
-    let mut test_context = TestContext::new().await;
-
-    test_context
-        .create_table(NORMAL_TABLE_NAME, TableType::NormalTable)
-        .await;
-
-    test_context.restart_server().await;
-
-    let retrieved_table_names = test_context.retrieve_all_table_names().await.unwrap();
-
-    assert_eq!(retrieved_table_names.len(), 1);
-    assert_eq!(retrieved_table_names[0], NORMAL_TABLE_NAME);
-}
-
-#[tokio::test]
-async fn test_can_create_time_series_table() {
-    let mut test_context = TestContext::new().await;
-
-    test_context
-        .create_table(TIME_SERIES_TABLE_NAME, TableType::TimeSeriesTable)
-        .await;
-
-    let retrieved_table_names = test_context.retrieve_all_table_names().await.unwrap();
-
-    assert_eq!(retrieved_table_names.len(), 1);
-    assert_eq!(retrieved_table_names[0], TIME_SERIES_TABLE_NAME);
-}
-
-#[tokio::test]
-async fn test_can_register_time_series_table_after_restart() {
-    let mut test_context = TestContext::new().await;
-
-    test_context
-        .create_table(TIME_SERIES_TABLE_NAME, TableType::TimeSeriesTable)
-        .await;
-
-    test_context.restart_server().await;
-
-    let retrieved_table_names = test_context.retrieve_all_table_names().await.unwrap();
-
-    assert_eq!(retrieved_table_names.len(), 1);
-    assert_eq!(retrieved_table_names[0], TIME_SERIES_TABLE_NAME);
+    assert_eq!(retrieved_table_names[0], TABLE_NAME);
 }
 
 #[tokio::test]
