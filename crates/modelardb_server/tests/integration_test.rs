@@ -360,36 +360,12 @@ async fn test_can_create_table() {
 }
 
 #[tokio::test]
-async fn test_can_create_register_and_list_multiple_normal_tables_and_time_series_tables() {
+async fn test_can_create_register_and_list_multiple_tables() {
     let mut test_context = TestContext::new().await;
-    let table_types = &[
-        TableType::NormalTable,
-        TableType::TimeSeriesTable,
-        TableType::TimeSeriesTableNoTag,
-        TableType::TimeSeriesTableAsField,
-    ];
 
-    // Create number_of_each_to_create of each table type.
-    let number_of_each_to_create = 5;
-    let mut table_names = Vec::with_capacity(number_of_each_to_create * table_types.len());
-    for table_type in table_types {
-        // The table type name is included to simplify determining which type of table caused this
-        // test to fail and to also make compilation fail if no table types are added to TableType.
-        let table_type_name = match table_type {
-            TableType::NormalTable => "normal_table",
-            TableType::TimeSeriesTable => "time_series_table",
-            TableType::TimeSeriesTableNoTag => "time_series_table_no_tag",
-            TableType::TimeSeriesTableAsField => "time_series_table_as_field",
-        };
-
-        for table_number in 0..number_of_each_to_create {
-            let table_name = table_type_name.to_owned() + &table_number.to_string();
-            test_context
-                .create_table(&table_name, TableType::NormalTable)
-                .await;
-
-            table_names.push(table_name);
-        }
+    let mut table_names: Vec<String> = (0..5).map(|number| format!("table_{number}")).collect();
+    for table_name in &table_names {
+        test_context.create_table(table_name).await;
     }
 
     // Sort the table names to simplify the comparisons.
