@@ -947,96 +947,28 @@ async fn test_avg_from_segments_equals_avg_from_data_points() {
     .await;
 }
 
-/// Asserts that the query executed on segments in `segment_query` returns a result within
-/// `error_bound` of an equivalent query executed on data points reconstructed from the segments by:
-/// 1. Generating a multivariate time series with one tag and ingesting it into a time series table.
-/// 2. Creating an equivalent query from `segment_query` that the optimizer cannot rewrite, so it is
-///    executed on segments.
-/// 3. Executing `segment_query` and the new equivalent query against the time series table
-///    containing the generated time series.
-/// 4. Comparing the query plans of `segment_query` and the new equivalent query to ensure the first
-///    query was rewritten by the optimizer and the other query was not.
-/// 5. Comparing the results of `segment_query` and the new equivalent query to ensure they are
-///    within `error_bound`.
-async fn assert_ne_query_plans_and_eq_result(segment_query: String, error_bound: f32) {
-    let mut test_context = TestContext::new().await;
-    let time_series = TestContext::generate_time_series_with_tag(false, None, Some("tag"));
+/// Return the result of querying the table created by [`table::TABLE_SQL`] after `record_batch` is
+/// ingested into it, i.e., `record_batch` with the error bounds of the table applied and the
+/// generated column computed.
+fn expected_query_result(record_batch: &RecordBatch) -> RecordBatch {
+    let table_metadata = table::table_metadata();
+    let stored_columns =
+        modelardb_compression::apply_error_bounds(&table_metadata, record_batch.clone()).unwrap();
+    let generated_values =
+        numeric::add(stored_columns.column(2), stored_columns.column(3)).unwrap();
 
-    ingest_time_series_and_flush_data(
-        &mut test_context,
-        &[time_series],
-        TIME_SERIES_TABLE_NAME,
-        TableType::TimeSeriesTable,
+    RecordBatch::try_new(
+        table_metadata.query_schema,
+        vec![
+            stored_columns.column(0).clone(),
+            stored_columns.column(1).clone(),
+            stored_columns.column(2).clone(),
+            generated_values,
+            stored_columns.column(3).clone(),
+            stored_columns.column(4).clone(),
+        ],
     )
-    .await;
-
-    // The predicate will guarantee that all data points will be included in the query but will
-    // prevent the optimizer from rewriting the query due to its presence in segment_query.
-    let data_point_query = format!("{segment_query} WHERE timestamp >= 0::TIMESTAMP");
-
-    let data_point_query_plans = test_context
-        .execute_query(format!("EXPLAIN {data_point_query}"))
-        .await
-        .unwrap();
-    let segment_query_plans = test_context
-        .execute_query(format!("EXPLAIN {segment_query}"))
-        .await
-        .unwrap();
-
-    let data_point_query_plans_text =
-        modelardb_types::array!(data_point_query_plans, 1, StringArray);
-    let segment_query_plans_text = modelardb_types::array!(segment_query_plans, 1, StringArray);
-    assert_ne!(data_point_query_plans, segment_query_plans);
-    assert!(data_point_query_plans_text.value(1).contains("GridExec"));
-    assert!(!segment_query_plans_text.value(1).contains("GridExec"));
-
-    let data_point_query_result_set = test_context.execute_query(data_point_query).await.unwrap();
-    let segment_query_result_set = test_context.execute_query(segment_query).await.unwrap();
-
-    if error_bound == 0.0 {
-        assert_eq!(data_point_query_result_set, segment_query_result_set);
-    } else {
-        assert_eq!(data_point_query_result_set.num_columns(), 1);
-        assert_eq!(data_point_query_result_set.num_rows(), 1);
-        assert_eq!(segment_query_result_set.num_columns(), 1);
-        assert_eq!(segment_query_result_set.num_rows(), 1);
-
-        let data_point_query_result =
-            modelardb_types::array!(data_point_query_result_set, 0, Float64Array);
-        let segment_query_result =
-            modelardb_types::array!(segment_query_result_set, 0, Float64Array);
-
-        let within_error_bound = modelardb_compression::is_value_within_error_bound(
-            ErrorBound::try_new_relative(error_bound).unwrap(),
-            data_point_query_result.value(0) as f32,
-            segment_query_result.value(0) as f32,
-        );
-
-        assert!(
-            within_error_bound,
-            "{} is not within {}% of {}.",
-            segment_query_result.value(0),
-            error_bound,
-            data_point_query_result.value(0)
-        );
-    }
-}
-
-/// Creates a table of type `table_type`, ingests `time_series`, and then flushes that data to disk.
-async fn ingest_time_series_and_flush_data(
-    test_context: &mut TestContext,
-    time_series: &[RecordBatch],
-    table_name: &str,
-    table_type: TableType,
-) {
-    test_context.create_table(table_name, table_type).await;
-
-    test_context
-        .send_time_series_to_server(table_name, time_series)
-        .await
-        .unwrap();
-
-    test_context.flush_data_to_disk().await;
+    .unwrap()
 }
 
 #[tokio::test]
