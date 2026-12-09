@@ -859,78 +859,34 @@ async fn test_can_get_configuration() {
 }
 
 #[tokio::test]
-async fn test_can_update_ingested_reserved_memory_in_bytes() {
-    let updated_configuration = update_and_get_configuration(
-        protocol::update_configuration::Setting::IngestedReservedMemoryInBytes as i32,
-    )
-    .await;
-
-    assert_eq!(updated_configuration.ingested_reserved_memory_in_bytes, 1);
-}
-
-#[tokio::test]
-async fn test_can_update_uncompressed_reserved_memory_in_bytes() {
-    let updated_configuration = update_and_get_configuration(
-        protocol::update_configuration::Setting::UncompressedReservedMemoryInBytes as i32,
-    )
-    .await;
-
-    assert_eq!(
-        updated_configuration.uncompressed_reserved_memory_in_bytes,
-        1
-    );
-}
-
-#[tokio::test]
-async fn test_can_update_compressed_reserved_memory_in_bytes() {
-    let updated_configuration = update_and_get_configuration(
-        protocol::update_configuration::Setting::CompressedReservedMemoryInBytes as i32,
-    )
-    .await;
-
-    assert_eq!(updated_configuration.compressed_reserved_memory_in_bytes, 1);
-}
-
-#[tokio::test]
-async fn test_can_update_segment_size_threshold_in_bytes() {
-    let updated_configuration = update_and_get_configuration(
-        protocol::update_configuration::Setting::SegmentSizeThresholdInBytes as i32,
-    )
-    .await;
-
-    assert_eq!(updated_configuration.segment_size_threshold_in_bytes, 1);
-}
-
-#[tokio::test]
-async fn test_can_update_optimize_target_file_size_in_bytes() {
-    let updated_configuration = update_and_get_configuration(
-        protocol::update_configuration::Setting::OptimizeTargetFileSizeInBytes as i32,
-    )
-    .await;
-
-    assert_eq!(updated_configuration.optimize_target_file_size_in_bytes, 1);
-}
-
-#[tokio::test]
-async fn test_can_update_vacuum_retention_period_in_seconds() {
-    let updated_configuration = update_and_get_configuration(
-        protocol::update_configuration::Setting::VacuumRetentionPeriodInSeconds as i32,
-    )
-    .await;
-
-    assert_eq!(updated_configuration.vacuum_retention_period_in_seconds, 1);
-}
-
-async fn update_and_get_configuration(setting: i32) -> protocol::Configuration {
+async fn test_can_update_configuration() {
     let mut test_context = TestContext::new().await;
-    test_context
-        .update_configuration(setting, Some(1))
-        .await
-        .unwrap();
+
+    for setting in [
+        protocol::update_configuration::Setting::IngestedReservedMemoryInBytes,
+        protocol::update_configuration::Setting::BufferSizeThresholdInBytes,
+        protocol::update_configuration::Setting::SegmentSizeThresholdInBytes,
+        protocol::update_configuration::Setting::OptimizeTargetFileSizeInBytes,
+        protocol::update_configuration::Setting::VacuumRetentionPeriodInSeconds,
+    ] {
+        test_context
+            .update_configuration(setting as i32, Some(1))
+            .await
+            .unwrap();
+    }
 
     let configuration_bytes = test_context.retrieve_action_bytes("GetConfiguration").await;
-    protocol::Configuration::decode(configuration_bytes).unwrap()
+    let configuration = protocol::Configuration::decode(configuration_bytes).unwrap();
+
+    assert_eq!(configuration.ingested_reserved_memory_in_bytes, 1);
+    assert_eq!(configuration.buffer_size_threshold_in_bytes, 1);
+    assert_eq!(configuration.segment_size_threshold_in_bytes, 1);
+    assert_eq!(configuration.optimize_target_file_size_in_bytes, 1);
+    assert_eq!(configuration.vacuum_retention_period_in_seconds, 1);
 }
+
+#[tokio::test]
+    let mut test_context = TestContext::new().await;
 
 #[tokio::test]
 async fn test_cannot_update_transfer_batch_size_in_bytes() {
