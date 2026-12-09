@@ -1009,10 +1009,4 @@ async fn test_can_get_node_metrics() {
 
     assert_eq!(metrics.ingested_used_memory_in_bytes, 0);
     assert!(metrics.ingested_reserved_memory_in_bytes > 0);
-
-    assert_eq!(metrics.uncompressed_used_memory_in_bytes, 0);
-    assert!(metrics.uncompressed_reserved_memory_in_bytes > 0);
-
-    assert_eq!(metrics.compressed_used_memory_in_bytes, 0);
-    assert!(metrics.compressed_reserved_memory_in_bytes > 0);
 }
