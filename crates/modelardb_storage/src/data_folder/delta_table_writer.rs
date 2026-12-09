@@ -233,7 +233,7 @@ mod tests {
     use arrow::array::{Float32Array, StringViewArray, TimestampMicrosecondArray};
     use arrow::datatypes::{ArrowPrimitiveType, DataType, Field, Schema};
     use futures::TryStreamExt;
-    use modelardb_test::table::{self, TABLE_NAME, files_in_table_folder};
+    use modelardb_test::table::{self, TABLE_NAME};
     use modelardb_types::types::{
         ArrowTimestamp, ArrowValue, ColumnMetadata, ErrorBound, TableMetadata,
     };
@@ -369,7 +369,7 @@ mod tests {
         let delta_table = delta_table_writer.rollback().await.unwrap();
 
         // The written file should be deleted and nothing should be committed.
-        assert_eq!(files_in_table_folder(&temp_dir), vec!["_delta_log"]);
+        assert_eq!(table::files_in_table_folder(&temp_dir), vec!["_delta_log"]);
         assert_eq!(delta_table.version(), Some(0));
     }
 
@@ -407,7 +407,7 @@ mod tests {
 
         // The valid record batch should be rolled back, so no files are left and nothing is
         // committed.
-        assert_eq!(files_in_table_folder(&temp_dir), vec!["_delta_log"]);
+        assert_eq!(table::files_in_table_folder(&temp_dir), vec!["_delta_log"]);
         assert_eq!(
             data_folder.delta_table(TABLE_NAME).await.unwrap().version(),
             Some(0)

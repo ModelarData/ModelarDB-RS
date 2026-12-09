@@ -149,7 +149,7 @@ mod tests {
 
     use std::collections::HashSet;
 
-    use modelardb_test::table::{self, TABLE_NAME, files_in_table_folder};
+    use modelardb_test::table::{self, TABLE_NAME};
     use tempfile::TempDir;
 
     const OPTIMIZE_TARGET_FILE_SIZE_IN_BYTES: u64 = 1024 * 1024;
@@ -172,7 +172,7 @@ mod tests {
 
         // The small files should be merged into a single file and the merged files vacuumed.
         assert_eq!(file_sizes(&compactor.local_data_folder).await.len(), 1);
-        assert_eq!(files_in_table_folder(&temp_dir).len(), 2);
+        assert_eq!(table::files_in_table_folder(&temp_dir).len(), 2);
     }
 
     #[tokio::test]
@@ -186,7 +186,7 @@ mod tests {
             .unwrap();
 
         // No files should be merged since the small files do not reach the target together.
-        assert_eq!(files_in_table_folder(&temp_dir).len(), BATCH_COUNT + 1);
+        assert_eq!(table::files_in_table_folder(&temp_dir).len(), BATCH_COUNT + 1);
     }
 
     #[tokio::test]
@@ -203,7 +203,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(files_in_table_folder(&temp_dir).len(), BATCH_COUNT + 1);
+        assert_eq!(table::files_in_table_folder(&temp_dir).len(), BATCH_COUNT + 1);
     }
 
     // Tests for the settings.

@@ -732,7 +732,7 @@ fn read_batches_from_path(path: &Path) -> Result<Vec<RecordBatch>> {
 mod tests {
     use super::*;
 
-    use modelardb_test::table::{self, TABLE_NAME, files_in_table_folder};
+    use modelardb_test::table::{self, TABLE_NAME};
     use tempfile::TempDir;
 
     use crate::test::{ROW_COUNT, create_data_folder_with_table};
@@ -788,7 +788,7 @@ mod tests {
         write_record_batch_with_batch_ids(&data_folder, HashSet::from([6, 7, 8])).await;
 
         // The three Apache Parquet files are stored alongside the _delta_log folder.
-        assert_eq!(files_in_table_folder(&temp_dir).len(), 4);
+        assert_eq!(table::files_in_table_folder(&temp_dir).len(), 4);
 
         // Optimize merges the small files into one, and vacuum physically deletes the stale files
         // left behind. Vacuum should only remove Parquet data files, never the _delta_log commits.
@@ -796,7 +796,7 @@ mod tests {
         data_folder.vacuum_table(TABLE_NAME, Some(0)).await.unwrap();
 
         // Only the single merged Apache Parquet file should remain alongside the _delta_log folder.
-        assert_eq!(files_in_table_folder(&temp_dir).len(), 2);
+        assert_eq!(table::files_in_table_folder(&temp_dir).len(), 2);
 
         // Rebuilding the WAL from the same folder must still recover every persisted batch id from
         // the Delta commit history. This proves optimize and vacuum did not discard the commits

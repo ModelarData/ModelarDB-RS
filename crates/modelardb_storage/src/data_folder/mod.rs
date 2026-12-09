@@ -992,7 +992,7 @@ mod tests {
 
     use arrow::compute;
     use arrow::datatypes::ArrowPrimitiveType;
-    use modelardb_test::table::{self, NoOpDataSink, TABLE_NAME, files_in_table_folder};
+    use modelardb_test::table::{self, NoOpDataSink, TABLE_NAME};
     use modelardb_types::types::ArrowTimestamp;
 
     use crate::test::{
@@ -1269,12 +1269,12 @@ mod tests {
         data_folder.truncate_table(TABLE_NAME).await.unwrap();
 
         // The stale Apache Parquet file should still exist on disk alongside the _delta_log folder.
-        assert_eq!(files_in_table_folder(&temp_dir).len(), 2);
+        assert_eq!(table::files_in_table_folder(&temp_dir).len(), 2);
 
         data_folder.vacuum_table(TABLE_NAME, Some(0)).await.unwrap();
 
         // Only the _delta_log folder should remain.
-        assert_eq!(files_in_table_folder(&temp_dir), vec!["_delta_log"]);
+        assert_eq!(table::files_in_table_folder(&temp_dir), vec!["_delta_log"]);
     }
 
     #[tokio::test]
@@ -1288,7 +1288,7 @@ mod tests {
         // is not yet stale and should still exist on disk.
         data_folder.vacuum_table(TABLE_NAME, None).await.unwrap();
 
-        assert_eq!(files_in_table_folder(&temp_dir).len(), 2);
+        assert_eq!(table::files_in_table_folder(&temp_dir).len(), 2);
     }
 
     #[tokio::test]
