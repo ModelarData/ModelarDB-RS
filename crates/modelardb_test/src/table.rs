@@ -19,8 +19,8 @@
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
-use arrow::datatypes::{ArrowPrimitiveType, Field, Schema};
+use arrow::array::{RecordBatch, StringViewArray};
+use arrow::datatypes::{ArrowPrimitiveType, DataType, Field, Schema};
 use async_trait::async_trait;
 use datafusion::common::ToDFSchema;
 use datafusion::datasource::sink::DataSink;
@@ -35,13 +35,15 @@ use modelardb_types::types::{
 };
 use tempfile::TempDir;
 
-/// SQL to create a table with a timestamp column, a column with an absolute error bound, a
-/// generated column, and a column with a relative error bound. The table has the metadata returned
-/// by [`table_metadata()`].
+/// SQL to create a table with a timestamp column, a lossless column, a column with an absolute
+/// error bound, a generated column, a column with a relative error bound, and a text column. The
+/// table has the metadata returned by [`table_metadata()`].
 pub const TABLE_SQL: &str = "CREATE TABLE test_table(timestamp TIMESTAMP, \
+    lossless_value REAL, \
     absolute_value REAL ERROR BOUND 1, \
     generated_value REAL AS (absolute_value + relative_value), \
-    relative_value REAL ERROR BOUND 5%)";
+    relative_value REAL ERROR BOUND 5%, \
+    text_value TEXT)";
 
 /// Name of the table used in tests.
 pub const TABLE_NAME: &str = "test_table";
@@ -89,9 +91,11 @@ pub fn table_metadata_protobuf_bytes() -> Vec<u8> {
 pub fn table_metadata() -> TableMetadata {
     let query_schema = Arc::new(Schema::new(vec![
         Field::new("timestamp", ArrowTimestamp::DATA_TYPE, true),
+        Field::new("lossless_value", ArrowValue::DATA_TYPE, true),
         Field::new("absolute_value", ArrowValue::DATA_TYPE, true),
         Field::new("generated_value", ArrowValue::DATA_TYPE, true),
         Field::new("relative_value", ArrowValue::DATA_TYPE, true),
+        Field::new("text_value", DataType::Utf8View, true),
     ]));
 
     let df_query_schema = query_schema.clone().to_dfschema().unwrap();
@@ -103,28 +107,33 @@ pub fn table_metadata() -> TableMetadata {
 
     let column_metadata = vec![
         ColumnMetadata::Stored(ErrorBound::Lossless),
+        ColumnMetadata::Stored(ErrorBound::Lossless),
         ColumnMetadata::Stored(ErrorBound::try_new_absolute(1.0).unwrap()),
         ColumnMetadata::Generated(generated_column),
         ColumnMetadata::Stored(ErrorBound::try_new_relative(5.0).unwrap()),
+        ColumnMetadata::Stored(ErrorBound::Lossless),
     ];
 
     TableMetadata::try_new(TABLE_NAME.to_owned(), query_schema, column_metadata).unwrap()
 }
 
 /// Return a [`RecordBatch`] with `row_count` rows in the stored schema of the table created by
-/// [`TABLE_SQL`]. The timestamps and the values in each row are the index of the row.
+/// [`TABLE_SQL`]. The timestamps, the values, and the text in each row are the index of the row.
 pub fn table_record_batch(row_count: usize) -> RecordBatch {
     let timestamps: Vec<Timestamp> = (0..row_count)
         .map(|timestamp| timestamp as Timestamp)
         .collect();
     let values: Vec<Value> = (0..row_count).map(|value| value as Value).collect();
+    let texts = (0..row_count).map(|text| text.to_string());
 
     RecordBatch::try_new(
         table_metadata().stored_schema,
         vec![
             Arc::new(TimestampArray::from(timestamps)),
             Arc::new(ValueArray::from(values.clone())),
+            Arc::new(ValueArray::from(values.clone())),
             Arc::new(ValueArray::from(values)),
+            Arc::new(StringViewArray::from_iter_values(texts)),
         ],
     )
     .unwrap()
