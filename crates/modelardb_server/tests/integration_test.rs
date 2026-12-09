@@ -224,6 +224,18 @@ impl TestContext {
         self.client.do_get(ticket).await
     }
 
+    /// Create the table created by [`table::TABLE_SQL`] in the server, ingest `record_batches`
+    /// into it through the `do_put()` method, and flush the data to disk.
+    async fn create_table_ingest_and_flush(&mut self, record_batches: &[RecordBatch]) {
+        self.create_table(TABLE_NAME).await;
+
+        self.send_record_batches_to_server(TABLE_NAME, record_batches)
+            .await
+            .unwrap();
+
+        self.flush_data_to_disk().await;
+    }
+
     /// Send `record_batches` to the server through the `do_put()` method to be ingested into
     /// `table_name`.
     async fn send_record_batches_to_server(
@@ -418,12 +430,9 @@ async fn test_can_truncate_table() {
     let mut test_context = TestContext::new().await;
     let record_batch = table::table_record_batch(ROW_COUNT);
 
-    ingest_record_batches_and_flush_data(
-        &mut test_context,
-        slice::from_ref(&record_batch),
-        TABLE_NAME,
-    )
-    .await;
+    test_context
+        .create_table_ingest_and_flush(slice::from_ref(&record_batch))
+        .await;
 
     // The data in memory should also be deleted by the truncate.
     test_context
@@ -460,12 +469,9 @@ async fn test_can_vacuum_table() {
     let mut test_context = TestContext::new().await;
 
     let record_batch = table::table_record_batch(ROW_COUNT);
-    ingest_record_batches_and_flush_data(
-        &mut test_context,
-        slice::from_ref(&record_batch),
-        TABLE_NAME,
-    )
-    .await;
+    test_context
+        .create_table_ingest_and_flush(slice::from_ref(&record_batch))
+        .await;
 
     test_context.truncate_table(TABLE_NAME).await.unwrap();
 
@@ -505,14 +511,11 @@ async fn test_can_optimize_table() {
     let mut test_context = TestContext::new().await;
 
     let record_batch = table::table_record_batch(ROW_COUNT);
-    ingest_record_batches_and_flush_data(
-        &mut test_context,
-        slice::from_ref(&record_batch),
-        TABLE_NAME,
-    )
-    .await;
+    test_context
+        .create_table_ingest_and_flush(slice::from_ref(&record_batch))
+        .await;
 
-    // ingest_record_batches_and_flush_data() writes one file. Ingest and flush three more times, so
+    // create_table_ingest_and_flush() writes one file. Ingest and flush three more times, so
     // there are four small files to merge.
     for _ in 0..3 {
         test_context
