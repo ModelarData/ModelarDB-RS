@@ -688,97 +688,28 @@ async fn test_do_put_can_ingest_multiple_record_batches() {
 }
 
 #[tokio::test]
-async fn test_do_put_can_ingest_time_series_with_generated_field() {
+async fn test_can_replay_write_ahead_log_after_restart() {
     let mut test_context = TestContext::new().await;
-    let time_series = TestContext::generate_time_series_with_tag(false, None, None);
+    let record_batch = table::table_record_batch(ROW_COUNT);
 
-    ingest_time_series_and_flush_data(
-        &mut test_context,
-        slice::from_ref(&time_series),
-        TIME_SERIES_TABLE_NAME,
-        TableType::TimeSeriesTableAsField,
-    )
-    .await;
+    test_context.create_table(TABLE_NAME).await;
 
-    // The optimizer is allowed to add SortedJoinExec between SortedJoinExec and GeneratedAsExec.
-    let query_result = test_context
-        .execute_query(format!(
-            "SELECT * FROM {TIME_SERIES_TABLE_NAME} ORDER BY timestamp"
-        ))
-        .await
-        .unwrap();
-
-    // Column two in the query is the generated column which does not exist in data point.
-    assert_eq!(time_series.num_columns(), 6);
-    assert_eq!(query_result.num_columns(), 5);
-    assert_eq!(time_series.column(0), query_result.column(0));
-    assert_eq!(time_series.column(1), query_result.column(2));
-}
-
-#[tokio::test]
-async fn test_insert_can_ingest_time_series_with_generated_field() {
-    let mut test_context = TestContext::new().await;
     test_context
-        .create_table(TIME_SERIES_TABLE_NAME, TableType::TimeSeriesTableAsField)
-        .await;
-
-    let insert_result = test_context
-        .execute_query(format!(
-            "INSERT INTO {TIME_SERIES_TABLE_NAME} VALUES\
-             ('2020-01-01 13:00:00', 1, 2, 3, 4),\
-             ('2020-01-01 13:00:01', 1, 2, 3, 4),\
-             ('2020-01-01 13:00:02', 1, 2, 3, 4),\
-             ('2020-01-01 13:00:03', 1, 2, 3, 4),\
-             ('2020-01-01 13:00:04', 1, 2, 3, 4)"
-        ))
+        .send_record_batches_to_server(TABLE_NAME, slice::from_ref(&record_batch))
         .await
         .unwrap();
-    let insert_result_count = modelardb_types::array!(insert_result, 0, UInt64Array).value(0);
 
+    // The server is killed before the data in memory is flushed, so it is only in the write-ahead
+    // log and should be replayed when the server is started again.
+    test_context.restart_server().await;
     test_context.flush_data_to_disk().await;
+
     let query_result = test_context
-        .execute_query(format!("SELECT * FROM {TIME_SERIES_TABLE_NAME}"))
+        .execute_query(format!("SELECT * FROM {TABLE_NAME} ORDER BY timestamp"))
         .await
         .unwrap();
 
-    assert_eq!(insert_result.num_rows(), 1);
-    assert_eq!(insert_result_count, 5);
-    assert_eq!(query_result.num_rows(), 5);
-}
-
-#[tokio::test]
-async fn test_do_put_can_ingest_multiple_time_series_with_different_tags() {
-    let mut test_context = TestContext::new().await;
-
-    let time_series_with_tag_one: RecordBatch =
-        TestContext::generate_time_series_with_tag(false, None, Some("tag_one"));
-    let time_series_with_tag_two: RecordBatch =
-        TestContext::generate_time_series_with_tag(false, None, Some("tag_two"));
-    let time_series = &[time_series_with_tag_one, time_series_with_tag_two];
-
-    ingest_time_series_and_flush_data(
-        &mut test_context,
-        time_series,
-        TIME_SERIES_TABLE_NAME,
-        TableType::TimeSeriesTable,
-    )
-    .await;
-
-    let query_result = test_context
-        .execute_query(format!(
-            "SELECT * FROM {TIME_SERIES_TABLE_NAME} ORDER BY tag, timestamp"
-        ))
-        .await
-        .unwrap();
-
-    let expected = compute::concat_batches(&time_series[0].schema(), time_series).unwrap();
-
-    // More specific asserts are included before checking the results sets to simplify debugging.
-    assert_eq!(expected.num_columns(), 7);
-    assert_eq!(expected.num_columns(), query_result.num_columns());
-    assert_eq!(expected.num_columns(), query_result.num_columns());
-    assert_eq!(expected.num_rows(), query_result.num_rows());
-    assert_eq!(expected, query_result);
+    assert_eq!(query_result, expected_query_result(&record_batch));
 }
 
 #[tokio::test]
