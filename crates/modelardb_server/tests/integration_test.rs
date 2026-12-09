@@ -165,62 +165,11 @@ impl TestContext {
         Ok(flight_client)
     }
 
-    /// Create a normal table or time series table with or without tags in the server through the
-    /// `do_action()` method and the `CreateTable` action.
-    async fn create_table(&mut self, table_name: &str, table_type: TableType) {
-        let cmd = match table_type {
-            TableType::NormalTable => {
-                format!(
-                    "CREATE TABLE {table_name}(
-                         timestamp TIMESTAMP,
-                         field_one REAL,
-                         field_two REAL,
-                         field_three REAL,
-                         field_four REAL,
-                         field_five REAL,
-                         metadata TEXT
-                     )"
-                )
-            }
-            TableType::TimeSeriesTable => {
-                format!(
-                    "CREATE TIME SERIES TABLE {table_name}(
-                         timestamp TIMESTAMP,
-                         field_one FIELD,
-                         field_two FIELD,
-                         field_three FIELD,
-                         field_four FIELD,
-                         field_five FIELD,
-                         tag TAG
-                     )"
-                )
-            }
-            TableType::TimeSeriesTableNoTag => {
-                format!(
-                    "CREATE TIME SERIES TABLE {table_name}(
-                         timestamp TIMESTAMP,
-                         field_one FIELD,
-                         field_two FIELD,
-                         field_three FIELD,
-                         field_four FIELD,
-                         field_five FIELD
-                     )"
-                )
-            }
-            TableType::TimeSeriesTableAsField => {
-                format!(
-                    "CREATE TIME SERIES TABLE {table_name}(
-                         timestamp TIMESTAMP,
-                         generated FIELD AS (field_one + CAST(37.0 AS REAL)),
-                         field_one FIELD,
-                         field_two FIELD,
-                         field_three FIELD
-                     )"
-                )
-            }
-        };
-
-        let ticket = Ticket { ticket: cmd.into() };
+    /// Create the table created by [`table::TABLE_SQL`] with the name `table_name` in the server
+    /// through the `do_get()` method.
+    async fn create_table(&mut self, table_name: &str) {
+        let sql = table::TABLE_SQL.replacen(TABLE_NAME, table_name, 1);
+        let ticket = Ticket { ticket: sql.into() };
 
         self.client.do_get(ticket).await.unwrap();
     }
