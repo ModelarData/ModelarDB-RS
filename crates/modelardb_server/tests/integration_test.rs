@@ -614,24 +614,23 @@ async fn test_can_list_actions() {
 }
 
 #[tokio::test]
-async fn test_do_put_can_ingest_time_series_with_tags() {
+async fn test_do_put_can_ingest_data() {
     let mut test_context = TestContext::new().await;
-    let time_series = TestContext::generate_time_series_with_tag(false, None, Some("location"));
+    let record_batch = table::table_record_batch(ROW_COUNT);
 
-    ingest_time_series_and_flush_data(
-        &mut test_context,
-        slice::from_ref(&time_series),
-        TIME_SERIES_TABLE_NAME,
-        TableType::TimeSeriesTable,
-    )
-    .await;
+    test_context
+        .create_table_ingest_and_flush(slice::from_ref(&record_batch))
+        .await;
 
     let query_result = test_context
-        .execute_query(format!("SELECT * FROM {TIME_SERIES_TABLE_NAME}"))
+        .execute_query(format!("SELECT * FROM {TABLE_NAME} ORDER BY timestamp"))
         .await
         .unwrap();
 
-    assert_eq!(time_series, query_result);
+    // The error bounds should be applied, which changes some values in relative_value, and the
+    // generated column should be computed.
+    assert_ne!(query_result.column(4), record_batch.column(3));
+    assert_eq!(query_result, expected_query_result(&record_batch));
 }
 
 #[tokio::test]
