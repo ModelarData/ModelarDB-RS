@@ -713,16 +713,16 @@ async fn test_can_replay_write_ahead_log_after_restart() {
 }
 
 #[tokio::test]
-async fn test_cannot_ingest_invalid_time_series() {
+async fn test_do_put_cannot_ingest_data_with_invalid_schema() {
     let mut test_context = TestContext::new().await;
-    let time_series = TestContext::generate_time_series_with_tag(false, None, None);
+    let record_batch = table::table_record_batch(ROW_COUNT)
+        .project(&[0, 1, 2, 3])
+        .unwrap();
 
-    test_context
-        .create_table(TIME_SERIES_TABLE_NAME, TableType::TimeSeriesTable)
-        .await;
+    test_context.create_table(TABLE_NAME).await;
 
     let response = test_context
-        .send_time_series_to_server(TIME_SERIES_TABLE_NAME, &[time_series])
+        .send_record_batches_to_server(TABLE_NAME, &[record_batch])
         .await;
 
     assert_eq!(
@@ -733,7 +733,7 @@ async fn test_cannot_ingest_invalid_time_series() {
     test_context.flush_data_to_disk().await;
 
     let query_result = test_context
-        .execute_query(format!("SELECT * FROM {TIME_SERIES_TABLE_NAME}"))
+        .execute_query(format!("SELECT * FROM {TABLE_NAME}"))
         .await
         .unwrap();
     assert_eq!(query_result.num_rows(), 0);
