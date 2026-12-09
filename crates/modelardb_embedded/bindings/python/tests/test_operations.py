@@ -113,9 +113,11 @@ class TestOperations(unittest.TestCase):
                 [field.metadata for field in schema],
                 [
                     None,
+                    None,
                     {b"Error Bound": b"1"},
                     {b"Generated As": b"(absolute_value + relative_value)"},
                     {b"Error Bound": b"5%"},
+                    None,
                 ],
             )
 
@@ -178,7 +180,7 @@ class TestOperations(unittest.TestCase):
             target_data_folder = Operations.open_local(target_temp_dir)
             create_table_in_data_folder(target_data_folder)
 
-            sql = f"SELECT timestamp, absolute_value, relative_value FROM {TABLE_NAME}"
+            sql = f"SELECT timestamp, lossless_value, absolute_value, relative_value, text_value FROM {TABLE_NAME}"
             source_data_folder.copy(sql, target_data_folder, TABLE_NAME)
 
             # After copying the data it should be in both tables.
@@ -204,7 +206,7 @@ class TestOperations(unittest.TestCase):
             create_table_in_data_folder(data_folder)
 
             with self.assertRaises(RuntimeError) as context:
-                sql = f"SELECT timestamp, absolute_value, relative_value FROM {TABLE_NAME}"
+                sql = f"SELECT timestamp, lossless_value, absolute_value, relative_value, text_value FROM {TABLE_NAME}"
                 data_folder.copy(sql, data_folder, TABLE_NAME)
 
             error_message = "Invalid Argument Error: The source and target cannot be the same data folder or client."
@@ -359,9 +361,11 @@ def table_query_schema() -> Schema:
     return pyarrow.schema(
         [
             ("timestamp", pyarrow.timestamp("us")),
+            ("lossless_value", pyarrow.float32()),
             ("absolute_value", pyarrow.float32()),
             ("generated_value", pyarrow.float32()),
             ("relative_value", pyarrow.float32()),
+            ("text_value", pyarrow.string_view()),
         ]
     )
 
@@ -370,9 +374,11 @@ def table_query_record_batch() -> RecordBatch:
     return pyarrow.RecordBatch.from_pydict(
         {
             "timestamp": [0, 1, 2],
+            "lossless_value": [0.0, 1.0, 2.0],
             "absolute_value": [0.0, 1.0, 2.0],
             "generated_value": [0.0, 2.0, 4.0],
             "relative_value": [0.0, 1.0, 2.0],
+            "text_value": ["0", "1", "2"],
         },
         table_query_schema(),
     )
