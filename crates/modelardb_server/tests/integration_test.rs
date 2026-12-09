@@ -224,57 +224,6 @@ impl TestContext {
         self.client.do_get(ticket).await
     }
 
-    /// Return a [`RecordBatch`] containing a time series with regular or irregular time stamps
-    /// depending on `generate_irregular_timestamps`, generated values with noise depending on
-    /// `multiply_noise_range`, and an optional tag.
-    fn generate_time_series_with_tag(
-        generate_irregular_timestamps: bool,
-        multiply_noise_range: Option<Range<f32>>,
-        maybe_tag: Option<&str>,
-    ) -> RecordBatch {
-        let (uncompressed_timestamps, mut uncompressed_values) =
-            data_generation::generate_multivariate_time_series(
-                TIME_SERIES_TEST_LENGTH,
-                5,
-                SEGMENT_TEST_MINIMUM_LENGTH..2 * SEGMENT_TEST_MINIMUM_LENGTH + 1,
-                generate_irregular_timestamps,
-                multiply_noise_range,
-                100.0..200.0,
-            );
-
-        let time_series_len = uncompressed_timestamps.len();
-
-        let mut fields = vec![
-            Field::new("timestamp", DataType::Timestamp(Microsecond, None), false),
-            Field::new("field_one", DataType::Float32, false),
-            Field::new("field_two", DataType::Float32, false),
-            Field::new("field_three", DataType::Float32, false),
-            Field::new("field_four", DataType::Float32, false),
-            Field::new("field_five", DataType::Float32, false),
-        ];
-
-        // 0 is used as the index for each call to remove() as a value is removed each time.
-        let mut columns: Vec<Arc<dyn Array>> = vec![
-            Arc::new(uncompressed_timestamps),
-            Arc::new(uncompressed_values.remove(0)),
-            Arc::new(uncompressed_values.remove(0)),
-            Arc::new(uncompressed_values.remove(0)),
-            Arc::new(uncompressed_values.remove(0)),
-            Arc::new(uncompressed_values.remove(0)),
-        ];
-
-        if let Some(tag) = maybe_tag {
-            fields.push(Field::new("tag", DataType::Utf8View, false));
-            columns.push(Arc::new(StringViewArray::from_iter_values(iter::repeat_n(
-                tag,
-                time_series_len,
-            ))));
-        }
-
-        let schema = Arc::new(Schema::new(fields));
-
-        RecordBatch::try_new(schema, columns).unwrap()
-    }
 
     /// Send `time_series` to the server through the `do_put()` method to be inserted into
     /// `table_name`.
