@@ -281,8 +281,8 @@ async fn execute_command(client: &mut Client, command_and_arguments: &str) -> Re
         // Print helpful information, explanations with \\ must be indented more to be aligned.
         "\\h" => {
             println!(
-                "CREATE [TIME SERIES] TABLE     Execute a CREATE TABLE or CREATE TIME SERIES TABLE statement.\n\
-                 INSERT INTO                    Execute an INSERT INTO statement. Must include generated columns.\n\
+                "CREATE TABLE                   Execute a CREATE TABLE statement.\n\
+                 INSERT INTO                    Execute an INSERT INTO statement. List the columns to leave out generated columns.\n\
                  SELECT                         Execute a SELECT statement.\n\
                  \\d TABLE_NAME                  Print the schema of a table with TABLE_NAME.\n\
                  \\dt                            Print the name of all the tables.\n\
