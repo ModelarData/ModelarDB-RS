@@ -384,61 +384,32 @@ async fn test_can_create_register_and_list_multiple_tables() {
 }
 
 #[tokio::test]
-async fn test_can_drop_normal_table() {
+async fn test_can_drop_table() {
     let mut test_context = TestContext::new().await;
-    test_context
-        .create_table(NORMAL_TABLE_NAME, TableType::NormalTable)
-        .await;
+    test_context.create_table(TABLE_NAME).await;
 
     let retrieved_table_names = test_context.retrieve_all_table_names().await.unwrap();
-    assert_eq!(retrieved_table_names[0], NORMAL_TABLE_NAME);
+    assert_eq!(retrieved_table_names[0], TABLE_NAME);
 
-    test_context.drop_table(NORMAL_TABLE_NAME).await.unwrap();
+    test_context.drop_table(TABLE_NAME).await.unwrap();
 
     let retrieved_table_names = test_context.retrieve_all_table_names().await.unwrap();
     assert_eq!(retrieved_table_names.len(), 0);
 
-    // It should be possible to create a normal table, drop it, and then create a new normal table
-    // with the same name.
-    test_context
-        .create_table(NORMAL_TABLE_NAME, TableType::NormalTable)
-        .await;
-}
-
-#[tokio::test]
-async fn test_can_drop_time_series_table() {
-    let mut test_context = TestContext::new().await;
-    test_context
-        .create_table(TIME_SERIES_TABLE_NAME, TableType::TimeSeriesTable)
-        .await;
-
-    let retrieved_table_names = test_context.retrieve_all_table_names().await.unwrap();
-    assert_eq!(retrieved_table_names[0], TIME_SERIES_TABLE_NAME);
-
-    test_context
-        .drop_table(TIME_SERIES_TABLE_NAME)
-        .await
-        .unwrap();
-
-    let retrieved_table_names = test_context.retrieve_all_table_names().await.unwrap();
-    assert_eq!(retrieved_table_names.len(), 0);
-
-    // It should be possible to create a time series table, drop it, and then create a new time
-    // series table with the same name.
-    test_context
-        .create_table(TIME_SERIES_TABLE_NAME, TableType::TimeSeriesTable)
-        .await;
+    // It should be possible to create a table, drop it, and then create a new table with the same
+    // name.
+    test_context.create_table(TABLE_NAME).await;
 }
 
 #[tokio::test]
 async fn test_cannot_drop_missing_table() {
     let mut test_context = TestContext::new().await;
 
-    let response = test_context.drop_table(NORMAL_TABLE_NAME).await;
+    let response = test_context.drop_table(TABLE_NAME).await;
 
     assert_eq!(
         response.err().unwrap().message(),
-        format!("Invalid Argument Error: Table with name '{NORMAL_TABLE_NAME}' does not exist.")
+        format!("Invalid Argument Error: Table with name '{TABLE_NAME}' does not exist.")
     );
 }
 
