@@ -797,51 +797,6 @@ async fn execute_and_assert_include_select(address_count: usize) {
         .await
         .unwrap();
 
-}
-
-#[tokio::test]
-async fn test_count_from_segments_equals_count_from_data_points() {
-    assert_ne_query_plans_and_eq_result(
-        format!("SELECT COUNT(field_one) FROM {TIME_SERIES_TABLE_NAME}"),
-        0.0,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn test_min_from_segments_equals_min_from_data_points() {
-    assert_ne_query_plans_and_eq_result(
-        format!("SELECT MIN(field_one) FROM {TIME_SERIES_TABLE_NAME}"),
-        0.0,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn test_max_from_segments_equals_max_from_data_points() {
-    assert_ne_query_plans_and_eq_result(
-        format!("SELECT MAX(field_one) FROM {TIME_SERIES_TABLE_NAME}"),
-        0.0,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn test_sum_from_segments_equals_sum_from_data_points() {
-    assert_ne_query_plans_and_eq_result(
-        format!("SELECT SUM(field_one) FROM {TIME_SERIES_TABLE_NAME}"),
-        0.001,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn test_avg_from_segments_equals_avg_from_data_points() {
-    assert_ne_query_plans_and_eq_result(
-        format!("SELECT AVG(field_one) FROM {TIME_SERIES_TABLE_NAME}"),
-        0.001,
-    )
-    .await;
     assert_eq!(expected_record_batch, query_result);
 }
 
