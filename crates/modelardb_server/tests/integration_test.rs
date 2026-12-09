@@ -665,55 +665,26 @@ async fn test_insert_can_ingest_data() {
 }
 
 #[tokio::test]
-async fn test_do_put_can_ingest_time_series_without_tags() {
+async fn test_do_put_can_ingest_multiple_record_batches() {
     let mut test_context = TestContext::new().await;
-    let time_series = TestContext::generate_time_series_with_tag(false, None, None);
 
-    ingest_time_series_and_flush_data(
-        &mut test_context,
-        slice::from_ref(&time_series),
-        TIME_SERIES_TABLE_NAME,
-        TableType::TimeSeriesTableNoTag,
-    )
-    .await;
+    // The record batches are the two halves of one record batch, so their timestamps are unique.
+    let record_batch = table::table_record_batch(2 * ROW_COUNT);
+    let record_batches = &[
+        record_batch.slice(0, ROW_COUNT),
+        record_batch.slice(ROW_COUNT, ROW_COUNT),
+    ];
 
-    let query_result = test_context
-        .execute_query(format!("SELECT * FROM {TIME_SERIES_TABLE_NAME}"))
-        .await
-        .unwrap();
-
-    assert_eq!(time_series, query_result);
-}
-
-#[tokio::test]
-async fn test_insert_can_ingest_time_series_without_tags() {
-    let mut test_context = TestContext::new().await;
     test_context
-        .create_table(TIME_SERIES_TABLE_NAME, TableType::TimeSeriesTableNoTag)
+        .create_table_ingest_and_flush(record_batches)
         .await;
 
-    let insert_result = test_context
-        .execute_query(format!(
-            "INSERT INTO {TIME_SERIES_TABLE_NAME} VALUES\
-             ('2020-01-01 13:00:00', 1, 2, 3, 4, 5),\
-             ('2020-01-01 13:00:01', 1, 2, 3, 4, 5),\
-             ('2020-01-01 13:00:02', 1, 2, 3, 4, 5),\
-             ('2020-01-01 13:00:03', 1, 2, 3, 4, 5),\
-             ('2020-01-01 13:00:04', 1, 2, 3, 4, 5)"
-        ))
-        .await
-        .unwrap();
-    let insert_result_count = modelardb_types::array!(insert_result, 0, UInt64Array).value(0);
-
-    test_context.flush_data_to_disk().await;
     let query_result = test_context
-        .execute_query(format!("SELECT * FROM {TIME_SERIES_TABLE_NAME}"))
+        .execute_query(format!("SELECT * FROM {TABLE_NAME} ORDER BY timestamp"))
         .await
         .unwrap();
 
-    assert_eq!(insert_result.num_rows(), 1);
-    assert_eq!(insert_result_count, 5);
-    assert_eq!(query_result.num_rows(), 5);
+    assert_eq!(query_result, expected_query_result(&record_batch));
 }
 
 #[tokio::test]
