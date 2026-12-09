@@ -456,34 +456,30 @@ async fn test_cannot_truncate_missing_table() {
 }
 
 #[tokio::test]
-async fn test_can_vacuum_normal_table() {
+async fn test_can_vacuum_table() {
     let mut test_context = TestContext::new().await;
 
-    let time_series = TestContext::generate_time_series_with_tag(false, None, Some("location"));
-    ingest_time_series_and_flush_data(
+    let record_batch = table::table_record_batch(ROW_COUNT);
+    ingest_record_batches_and_flush_data(
         &mut test_context,
-        slice::from_ref(&time_series),
-        NORMAL_TABLE_NAME,
-        TableType::NormalTable,
+        slice::from_ref(&record_batch),
+        TABLE_NAME,
     )
     .await;
 
-    test_context
-        .truncate_table(NORMAL_TABLE_NAME)
-        .await
-        .unwrap();
+    test_context.truncate_table(TABLE_NAME).await.unwrap();
 
     // The files should still exist on disk even though they are no longer active.
     let table_path = format!(
         "{}/tables/{}",
         test_context.temp_dir.path().to_str().unwrap(),
-        NORMAL_TABLE_NAME
+        TABLE_NAME
     );
     let files = std::fs::read_dir(&table_path).unwrap();
     assert_eq!(files.count(), 2);
 
     test_context
-        .vacuum_table(NORMAL_TABLE_NAME, Some(0))
+        .vacuum_table(TABLE_NAME, Some(0))
         .await
         .unwrap();
 
@@ -493,51 +489,14 @@ async fn test_can_vacuum_normal_table() {
 }
 
 #[tokio::test]
-async fn test_can_vacuum_time_series_table() {
-    let mut test_context = TestContext::new().await;
-
-    let time_series = TestContext::generate_time_series_with_tag(false, None, Some("location"));
-    ingest_time_series_and_flush_data(
-        &mut test_context,
-        slice::from_ref(&time_series),
-        TIME_SERIES_TABLE_NAME,
-        TableType::TimeSeriesTable,
-    )
-    .await;
-
-    test_context
-        .truncate_table(TIME_SERIES_TABLE_NAME)
-        .await
-        .unwrap();
-
-    // The files should still exist on disk even though they are no longer active.
-    let partition_path = format!(
-        "{}/tables/{}/field_column=1/tag=location",
-        test_context.temp_dir.path().to_str().unwrap(),
-        TIME_SERIES_TABLE_NAME
-    );
-    let files = std::fs::read_dir(&partition_path).unwrap();
-    assert_eq!(files.count(), 1);
-
-    test_context
-        .vacuum_table(TIME_SERIES_TABLE_NAME, Some(0))
-        .await
-        .unwrap();
-
-    // No files should remain in the partition folder.
-    let files = std::fs::read_dir(&partition_path).unwrap();
-    assert_eq!(files.count(), 0);
-}
-
-#[tokio::test]
 async fn test_cannot_vacuum_missing_table() {
     let mut test_context = TestContext::new().await;
 
-    let response = test_context.vacuum_table(NORMAL_TABLE_NAME, None).await;
+    let response = test_context.vacuum_table(TABLE_NAME, None).await;
 
     assert_eq!(
         response.err().unwrap().message(),
-        format!("Invalid Argument Error: Table with name '{NORMAL_TABLE_NAME}' does not exist.")
+        format!("Invalid Argument Error: Table with name '{TABLE_NAME}' does not exist.")
     );
 }
 
