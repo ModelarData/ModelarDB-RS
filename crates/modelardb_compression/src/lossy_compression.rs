@@ -141,25 +141,30 @@ pub fn is_value_within_error_bound(
 ) -> bool {
     match error_bound {
         ErrorBound::Absolute(error_bound) => {
-            // Needed to allow +INFINITY, -INFINITY, and NAN values to be stored losslessly.
             if equal_or_nan(real_value as f64, approximate_value as f64) {
+                // Ensure +INFINITY, -INFINITY, and NAN values are stored losslessly.
                 true
             } else {
                 Value::abs(real_value - approximate_value) <= error_bound
             }
         }
         ErrorBound::Relative(error_bound) => {
-            // Needed because result becomes NAN and approximate_value is rejected if
-            // approximate_value and real_value are zero, and because NAN != NAN.
             if equal_or_nan(real_value as f64, approximate_value as f64) {
+                // Ensure equal values, e.g., two zeros, same infinities, and NANs are not rejected.
                 true
+            } else if !real_value.is_finite() || !approximate_value.is_finite() {
+                // Ensure that approximate_value is immediately rejected if the values are not equal
+                // and one of them is infinite or NAN as approximate_value then cannot be within the
+                // error bound. It is done directly instead of relying on the division producing NAN
+                // or infinity to make the code simpler to read and not trigger Kani's NaN check.
+                false
             } else {
                 let difference = real_value - approximate_value;
                 let result = Value::abs(difference / real_value);
                 (result * 100.0) <= error_bound
             }
         }
-        // Bits are compared so -0.0 and 0.0 and NaNs with different payloads are not equal.
+        // Ensure values like -0.0 and 0.0, and NaNs with different payloads, are not equal.
         ErrorBound::Lossless => real_value.to_bits() == approximate_value.to_bits(),
     }
 }
