@@ -204,7 +204,7 @@ columns, the `INSERT` statement must list the other columns, since the values of
 `modelardbd`. For example, data can be inserted into a table with a generated column as follows.
 
 ```sql
-CREATE TABLE wind_turbine_power(timestamp TIMESTAMP, wind_turbine TEXT, wind_speed REAL, power REAL AS (wind_speed * wind_speed * wind_speed))
+CREATE TABLE wind_turbine_power(timestamp TIMESTAMP, wind_turbine TEXT, wind_speed REAL, power REAL AS (wind_speed * wind_speed))
 INSERT INTO wind_turbine_power (timestamp, wind_turbine, wind_speed) VALUES ('2020-01-01 00:00:00', '1026', 4.0)
 ```
 
@@ -407,11 +407,11 @@ for flight_stream_chunk in flight_stream_reader:
 ### Embed Library
 
 ModelarDB includes an embeddable library in the form of `modelardb_embedded`. It allows programming languages to execute
-queries against or write to `modelardbd` or a data folder directly. A C-API allows other programming
-languages than Rust to also use `modelardb_embedded`. The location where queries and writes are executed is specified
-using the set of `open_*()` methods and the `connect()` method. The other methods in `modelardb_embedded` work for both
-local disk, object store, and `modelardbd` with a few exceptions. Thus, a program can be developed against
-a small data set in a local data folder and then scaled by switching to `modelardbd`.
+queries against or write to `modelardbd` or a data folder directly. A C-API allows other programming languages than
+Rust to also use `modelardb_embedded`. The location where queries and writes are executed is specified using the set of
+`open_*()` methods and the `connect()` method. The other methods in `modelardb_embedded` work for both local disk,
+object store, and `modelardbd` with a few exceptions. Thus, a program can be developed against a small data set in a
+local data folder and then scaled by switching to `modelardbd`.
 
 ```python
 import modelardb
@@ -428,6 +428,59 @@ remote_data_folder = modelardb.open_azure(account_name, access_key, container_na
 # Execute queries and write to a `modelardbd` instance.
 modelardb_node = modelardb.connect(url)
 ```
+
+Tables are created with `create()`, which takes the schema of the table and optionally error bounds for its `float32`
+columns and SQL expressions for its generated columns, e.g., `generated_columns={"power": "wind_speed * wind_speed"}`.
+Data is written with `write()` and must contain the columns in the table that are not generated, with the same types
+as returned by `schema()`, e.g., `pyarrow.string_view()` for text. Data is read with `read()`. The following example
+creates the table `wind_turbine` from above in a local data folder, writes three data points to it, and reads them.
+
+```python
+import pyarrow
+import modelardb
+from modelardb import RelativeErrorBound
+
+data_folder = modelardb.open_local(data_folder_path)
+
+schema = pyarrow.schema([
+    ("timestamp", pyarrow.timestamp("us")),
+    ("wind_turbine", pyarrow.string_view()),
+    ("wind_direction", pyarrow.float32()),
+    ("wind_speed", pyarrow.float32()),
+])
+data_folder.create("wind_turbine", schema, error_bounds={"wind_speed": RelativeErrorBound(1.0)})
+
+batch = pyarrow.RecordBatch.from_arrays(
+    [
+        pyarrow.array([100, 200, 300], pyarrow.timestamp("us")),
+        pyarrow.array(["1026", "1026", "1026"], pyarrow.string_view()),
+        pyarrow.array([300.0, 300.0, 300.0], pyarrow.float32()),
+        pyarrow.array([4.0, 4.0, 4.0], pyarrow.float32()),
+    ],
+    schema=schema,
+)
+data_folder.write("wind_turbine", batch)
+
+print(data_folder.read("SELECT * FROM wind_turbine"))
+```
+
+`copy()` and `move()` write the data to the target table with `write()`, so the error bounds of the target table are
+applied to the data again. Thus, data copied or moved from a table with error bounds to another table with error bounds
+can deviate from the data that was originally written by more than either error bound.
+
+`modelardb_embedded` can also open the data folder of a running `modelardbd` instance, e.g., to write data to it
+directly. However, `modelardbd` does not yet prevent other processes from changing its data folder in ways that
+conflict with its own changes. So, only use `write()`, `read()`, `copy()`, `vacuum()`, and `move()` with the data
+folder as the target on the data folder of a running `modelardbd` instance. Use `connect()` for everything else, e.g.,
+to create, drop, truncate, or optimize tables. Be aware that reading from the data folder only returns the data that
+`modelardbd` has written to its tables and not the data it still has in memory. Also, a data folder only knows the
+tables that existed when it was opened and the tables created through it, so it must be opened again to use tables
+that `modelardbd` created afterward. Finally, when a table is truncated, rows written to it directly by another process
+while it is being truncated are not removed.
+
+When running a cluster of `modelardbd` instances, use `connect()` to create and drop tables, so the tables are created
+and dropped in all `modelardbd` instances in the cluster. Creating or dropping tables in the cluster's object store with
+`open_s3()` or `open_azure()` does not update the `modelardbd` instances.
 
 ## ModelarDB configuration
 
