@@ -36,16 +36,14 @@ use crate::error::{ModelarDbTypesError, Result};
 pub type Timestamp = std::primitive::i64; // It is signed to match TimestampMicrosecondType.
 pub type ArrowTimestamp = arrow::datatypes::TimestampMicrosecondType;
 
-// Types used for a collection of timestamps.
-pub type TimestampBuilder = arrow::array::PrimitiveBuilder<ArrowTimestamp>;
+// Type used for a collection of timestamps.
 pub type TimestampArray = arrow::array::PrimitiveArray<ArrowTimestamp>;
 
 // Types used for a single value.
 pub type Value = std::primitive::f32;
 pub type ArrowValue = arrow::datatypes::Float32Type;
 
-// Types used for a collection of values.
-pub type ValueBuilder = arrow::array::PrimitiveBuilder<ArrowValue>;
+// Type used for a collection of values.
 pub type ValueArray = arrow::array::PrimitiveArray<ArrowValue>;
 
 /// Maximum period in seconds that data can be retained in ModelarDB before it is deleted by a
