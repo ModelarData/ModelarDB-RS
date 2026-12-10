@@ -1043,10 +1043,10 @@ mod tests {
     // Tests for encode_query_result().
     #[tokio::test]
     async fn test_encode_query_result_only_encodes_data_referenced_by_sliced_view_arrays() {
-        // Create a record batch with enough strings that its size is larger then what can be sent.
+        // Create a record batch with enough strings that its size is larger than what can be sent.
         let strings = StringViewArray::from_iter_values((0..4096).map(|i| format!("{i:x>2048}")));
         let schema = Arc::new(Schema::new(vec![Field::new(
-            "tag",
+            "text",
             DataType::Utf8View,
             false,
         )]));

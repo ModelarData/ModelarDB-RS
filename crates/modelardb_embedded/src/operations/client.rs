@@ -101,8 +101,8 @@ impl Client {
         Ok(())
     }
 
-    /// Flushes all data in memory to disk and then transfers all compressed data to the remote
-    /// object store. If the data could not be flushed, [`ModelarDbEmbeddedError`] is returned.
+    /// Flushes all data in memory to disk and then transfers all data on disk to the remote object
+    /// store. If the data could not be flushed, [`ModelarDbEmbeddedError`] is returned.
     pub async fn flush_node(&mut self) -> Result<()> {
         self.send_action("FlushNode", vec![]).await?;
 

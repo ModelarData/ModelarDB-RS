@@ -42,7 +42,7 @@ use sqlparser::ast::Statement;
 use crate::error::Result;
 use crate::query::modelardb_table::ModelarDbTable;
 
-/// The folder storing compressed table data in the data folders.
+/// The folder storing table data in the data folders.
 const TABLE_FOLDER: &str = "tables";
 
 /// The folder storing metadata in the data folders.
