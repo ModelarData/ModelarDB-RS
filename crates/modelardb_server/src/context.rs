@@ -347,8 +347,6 @@ impl Context {
 mod tests {
     use super::*;
 
-    use std::collections::HashSet;
-
     use clap::Parser;
     use modelardb_storage::data_folder::DataFolder;
     use modelardb_test::table::{self, TABLE_NAME};
@@ -490,7 +488,7 @@ mod tests {
     async fn test_truncate_table() {
         let temp_dir = tempfile::tempdir().unwrap();
         let context = create_context_with_table(&temp_dir).await;
-        write_record_batch_to_local_data_folder(&context).await;
+        table::write_files(&context.data_folders.local_data_folder, 1, 10).await;
         ingest_record_batch(&context).await.unwrap();
 
         context.truncate_table(TABLE_NAME).await.unwrap();
@@ -500,7 +498,7 @@ mod tests {
         assert!(local_data_folder.table_exists(TABLE_NAME).await.unwrap());
 
         // The table data should be deleted from the Delta Lake and the storage engine.
-        assert_eq!(active_file_count(&context).await, 0);
+        assert_eq!(table::file_count(local_data_folder).await, 0);
         assert_eq!(context.storage_engine.ingested_used_memory_in_bytes(), 0);
 
         // The table should still be in the storage engine, so data can be ingested into it.
@@ -525,7 +523,7 @@ mod tests {
     async fn test_vacuum_table() {
         let temp_dir = tempfile::tempdir().unwrap();
         let context = create_context_with_table(&temp_dir).await;
-        write_record_batch_to_local_data_folder(&context).await;
+        table::write_files(&context.data_folders.local_data_folder, 1, 10).await;
 
         context.truncate_table(TABLE_NAME).await.unwrap();
 
@@ -573,18 +571,16 @@ mod tests {
     async fn test_optimize_table() {
         let temp_dir = tempfile::tempdir().unwrap();
         let context = create_context_with_table(&temp_dir).await;
+        let local_data_folder = &context.data_folders.local_data_folder;
 
         // Write four batches, so there are four separate commits, each producing a small file.
-        for _ in 0..4 {
-            write_record_batch_to_local_data_folder(&context).await;
-        }
-
-        assert_eq!(active_file_count(&context).await, 4);
+        table::write_files(local_data_folder, 4, 10).await;
+        assert_eq!(table::file_count(local_data_folder).await, 4);
 
         context.optimize_table(TABLE_NAME, None).await.unwrap();
 
         // The small files should be merged into a single active file.
-        assert_eq!(active_file_count(&context).await, 1);
+        assert_eq!(table::file_count(local_data_folder).await, 1);
     }
 
     #[tokio::test]
@@ -667,29 +663,6 @@ mod tests {
             .storage_engine
             .ingest(TABLE_NAME, table::table_record_batch(10))
             .await
-    }
-
-    /// Write a batch of data directly to the table in the local data folder, so it is saved in its
-    /// own file without being buffered in the storage engine.
-    async fn write_record_batch_to_local_data_folder(context: &Context) {
-        context
-            .data_folders
-            .local_data_folder
-            .write_record_batches(TABLE_NAME, &[table::table_record_batch(10)], HashSet::new())
-            .await
-            .unwrap();
-    }
-
-    /// Return the number of active files in the table in the local data folder.
-    async fn active_file_count(context: &Context) -> usize {
-        let delta_table = context
-            .data_folders
-            .local_data_folder
-            .delta_table(TABLE_NAME)
-            .await
-            .unwrap();
-
-        delta_table.get_file_uris().unwrap().count()
     }
 
     /// Create a [`Context`] that uses `temp_dir` as the local data folder and query data folder and
