@@ -123,6 +123,13 @@ impl Ingestion {
     /// buffer could not be flushed to free memory, return [`ModelarDbServerError`].
     pub(super) async fn ingest(&self, table_name: &str, record_batch: RecordBatch) -> Result<()> {
         let table_state = self.table_states.get(table_name)?;
+
+        // Empty batches are skipped, since they would be logged and kept in the buffer without
+        // using memory, so many of them could grow the buffer without it ever being flushed.
+        if record_batch.num_rows() == 0 {
+            return Ok(());
+        }
+
         self.ingest_into_table(&table_state, record_batch, None)
             .await
     }
@@ -605,6 +612,18 @@ mod tests {
                  '{TABLE_NAME}'."
             )
         );
+        assert!(unpersisted_batches(&ingestion).await.is_empty());
+        assert_eq!(ingestion.ingested_used_memory_in_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_ingest_empty_data() {
+        let (_temp_dir, ingestion) = create_ingestion_with_table().await;
+
+        let record_batch = RecordBatch::new_empty(table::table_metadata().stored_schema);
+        ingestion.ingest(TABLE_NAME, record_batch).await.unwrap();
+
+        // The empty data should be neither logged nor buffered.
         assert!(unpersisted_batches(&ingestion).await.is_empty());
         assert_eq!(ingestion.ingested_used_memory_in_bytes(), 0);
     }
