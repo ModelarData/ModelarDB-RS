@@ -292,15 +292,16 @@ modelardb
 ```
 
 Be aware that the REPL currently does not support splitting SQL statements over multiple lines, thus SQL statements do
-not need to end with a `;`. In addition to `CREATE TIME SERIES TABLE`, ModelarDB also extends SQL with an `INCLUDE` clause
-with the format `INCLUDE address[, address]*`. When this clause is prepended to a `SELECT` statement, a `modelardbd`
-instance executes the `SELECT` statement on the data it manages and forwards the statement to `modelardbd` instances at
-the provided addresses. Afterwards, the `modelardbd` instance that initially received the query, unions the result from
-all `modelardbd` instances and returns it to the client. As an example, this can be used to execute a `SELECT` statement
-on both the data in the cloud and a specific edge node. Although, be aware that this does not make the edge node
-transfer the data it manages to the cloud, only the result of the query.
+not need to end with a `;`. In addition to error bounds in `CREATE TABLE`, ModelarDB also extends SQL with an `INCLUDE`
+clause with the format `INCLUDE address[, address]*`. When this clause is prepended to a `SELECT` statement, a
+`modelardbd` instance executes the `SELECT` statement on the data it manages and forwards the statement to `modelardbd`
+instances at the provided addresses. Afterwards, the `modelardbd` instance that initially received the query, unions
+the result from all `modelardbd` instances and returns it to the client. As an example, this can be used to execute a
+`SELECT` statement on both the data in the cloud and a specific edge node. Although, be aware that this does not make
+the edge node transfer the data it manages to the cloud, only the result of the query.
 
 In addition to SQL statements, the REPL supports the following commands:
+
 - `\d table_name` - Print the schema of the table with `table_name`.
 - `\dt` - Print the name of all the tables.
 - `\dc` - Print the configuration of the node.
@@ -313,24 +314,24 @@ In addition to SQL statements, the REPL supports the following commands:
 - `\k` - Flush data to disk, kill the node, and quit `modelardb`.
 - `\q` - Quit `modelardb`.
 
-```sql
+```text
 ModelarDB> \dt
 wind_turbine
 ModelarDB> \d wind_turbine
-timestamp: Timestamp(Microsecond, None)
-wind_turbine: Utf8
+timestamp: Timestamp(µs)
+wind_turbine: Utf8View
 wind_direction: Float32
 wind_speed: Float32, Error Bound 1%
 ModelarDB> SELECT * FROM wind_turbine LIMIT 5
-+-------------------------+--------------+------------+----------------+
-| timestamp               | wind_turbine | wind_speed | wind_direction |
-+-------------------------+--------------+------------+----------------+
-| 2020-01-01T00:00:00.000 | KL3773       | 4.7987617  | 12.195049      |
-| 2020-01-01T00:00:00.100 | KL3773       | 4.7562086  | 10.183235      |
-| 2020-01-01T00:00:00.200 | KL3773       | 4.7384476  | 9.4519857      |
-| 2020-01-01T00:00:00.300 | KL3773       | 4.7108905  | 9.8607325      |
-| 2020-01-01T00:00:00.400 | KL3773       | 4.6879335  | 10.083183      |
-+-------------------------+--------------+------------+----------------+
++-------------------------+--------------+----------------+------------+
+| timestamp               | wind_turbine | wind_direction | wind_speed |
++-------------------------+--------------+----------------+------------+
+| 2020-01-01T00:00:00.000 | KL3773       | 12.195049      | 4.7987617  |
+| 2020-01-01T00:00:00.100 | KL3773       | 10.183235      | 4.7562086  |
+| 2020-01-01T00:00:00.200 | KL3773       | 9.4519857      | 4.7384476  |
+| 2020-01-01T00:00:00.300 | KL3773       | 9.8607325      | 4.7108905  |
+| 2020-01-01T00:00:00.400 | KL3773       | 10.083183      | 4.6879335  |
++-------------------------+--------------+----------------+------------+
 ModelarDB>
 ```
 
