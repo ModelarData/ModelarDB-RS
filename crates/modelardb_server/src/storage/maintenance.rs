@@ -347,6 +347,7 @@ mod tests {
     #[tokio::test]
     async fn test_optimize_table_after_stop() {
         let (_temp_dirs, maintenance) = create_maintenance(false).await;
+        table::write_files(&maintenance.local_data_folder, 3, ROW_COUNT).await;
         maintenance.stop().await;
 
         let result = maintenance.optimize_table(TABLE_NAME, None).await;
@@ -355,6 +356,7 @@ mod tests {
             result.unwrap_err().to_string(),
             "Invalid State Error: Tables cannot be maintained since the storage engine is closed."
         );
+        assert_eq!(table::file_count(&maintenance.local_data_folder).await, 3);
     }
 
     #[tokio::test]
