@@ -147,8 +147,7 @@ impl DataStorageCompactor {
 mod tests {
     use super::*;
 
-    use std::collections::HashSet;
-
+    use modelardb_test::data_folder;
     use modelardb_test::table::{self, TABLE_NAME};
     use tempfile::TempDir;
 
@@ -162,7 +161,7 @@ mod tests {
         let (temp_dir, compactor) = create_data_storage_compactor_with_files().await;
 
         // A target that is equal to the total size of the files makes them compactable together.
-        let initial_file_sizes = file_sizes(&compactor.local_data_folder).await;
+        let initial_file_sizes = table::file_sizes(&compactor.local_data_folder).await;
         compactor.set_optimize_target_file_size_in_bytes(initial_file_sizes.iter().sum());
 
         compactor
@@ -171,7 +170,7 @@ mod tests {
             .unwrap();
 
         // The small files should be merged into a single file and the merged files vacuumed.
-        assert_eq!(file_sizes(&compactor.local_data_folder).await.len(), 1);
+        assert_eq!(table::file_count(&compactor.local_data_folder).await, 1);
         assert_eq!(table::files_in_table_folder(&temp_dir).len(), 2);
     }
 
@@ -179,7 +178,7 @@ mod tests {
     async fn test_do_not_compact_table_when_small_files_are_below_target() {
         let (temp_dir, compactor) = create_data_storage_compactor_with_files().await;
 
-        let file_sizes = file_sizes(&compactor.local_data_folder).await;
+        let file_sizes = table::file_sizes(&compactor.local_data_folder).await;
         compactor
             .compact_table_if_needed(TABLE_NAME, &file_sizes)
             .await
@@ -200,7 +199,7 @@ mod tests {
         // are compactable.
         compactor.set_optimize_target_file_size_in_bytes(1);
 
-        let file_sizes = file_sizes(&compactor.local_data_folder).await;
+        let file_sizes = table::file_sizes(&compactor.local_data_folder).await;
         compactor
             .compact_table_if_needed(TABLE_NAME, &file_sizes)
             .await
@@ -235,19 +234,10 @@ mod tests {
     /// table created by [`table::TABLE_SQL`] with [`BATCH_COUNT`] small files.
     async fn create_data_storage_compactor_with_files() -> (TempDir, DataStorageCompactor) {
         let temp_dir = tempfile::tempdir().unwrap();
-        let local_data_folder = Arc::new(DataFolder::open_local(temp_dir.path()).await.unwrap());
+        let local_data_folder =
+            Arc::new(data_folder::local_file_system_data_folder_with_table(temp_dir.path()).await);
 
-        local_data_folder
-            .create_table(&table::table_metadata())
-            .await
-            .unwrap();
-
-        for _ in 0..BATCH_COUNT {
-            local_data_folder
-                .write_record_batches(TABLE_NAME, &[table::table_record_batch(10)], HashSet::new())
-                .await
-                .unwrap();
-        }
+        table::write_files(&local_data_folder, BATCH_COUNT, 10).await;
 
         let compactor = DataStorageCompactor::new(
             local_data_folder,
@@ -256,15 +246,5 @@ mod tests {
         );
 
         (temp_dir, compactor)
-    }
-
-    /// Return the size of each file in the table in `local_data_folder`.
-    async fn file_sizes(local_data_folder: &DataFolder) -> Vec<u64> {
-        let (_version, file_sizes) = local_data_folder
-            .table_version_and_file_sizes(TABLE_NAME)
-            .await
-            .unwrap();
-
-        file_sizes
     }
 }
