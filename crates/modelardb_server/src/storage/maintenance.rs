@@ -284,15 +284,14 @@ async fn maintain_tables_periodically(
 mod tests {
     use super::*;
 
-    use std::collections::HashSet;
-
     use datafusion::arrow::compute;
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, UnboundedMemoryPool};
+    use modelardb_test::data_folder;
     use modelardb_test::table::{self, TABLE_NAME};
     use tempfile::TempDir;
 
-    /// Number of rows in the batch in each file written by [`write_files()`].
+    /// Number of rows in each file written by the tests.
     const ROW_COUNT: usize = 10;
 
     const MISSING_TABLE_NAME: &str = "missing_table";
@@ -313,12 +312,12 @@ mod tests {
     async fn test_optimize_table() {
         let (_temp_dirs, maintenance) = create_maintenance(false).await;
 
-        write_files(&maintenance.local_data_folder, 3).await;
-        assert_eq!(file_count(&maintenance.local_data_folder).await, 3);
+        table::write_files(&maintenance.local_data_folder, 3, ROW_COUNT).await;
+        assert_eq!(table::file_count(&maintenance.local_data_folder).await, 3);
 
         maintenance.optimize_table(TABLE_NAME, None).await.unwrap();
 
-        assert_eq!(file_count(&maintenance.local_data_folder).await, 1);
+        assert_eq!(table::file_count(&maintenance.local_data_folder).await, 1);
     }
 
     #[tokio::test]
@@ -340,7 +339,7 @@ mod tests {
     async fn test_transfer() {
         let (temp_dirs, maintenance) = create_maintenance(true).await;
 
-        write_files(&maintenance.local_data_folder, 1).await;
+        table::write_files(&maintenance.local_data_folder, 1, ROW_COUNT).await;
         maintenance.transfer().await.unwrap();
 
         assert_transferred(&temp_dirs, &maintenance).await;
@@ -363,12 +362,12 @@ mod tests {
     async fn test_maintain_tables_compacts_table() {
         let (_temp_dirs, maintenance) = create_maintenance(false).await;
 
-        write_files(&maintenance.local_data_folder, 3).await;
+        table::write_files(&maintenance.local_data_folder, 3, ROW_COUNT).await;
         set_optimize_target_file_size_to_table_size(&maintenance).await;
 
         maintenance.maintain_tables().await;
 
-        assert_eq!(file_count(&maintenance.local_data_folder).await, 1);
+        assert_eq!(table::file_count(&maintenance.local_data_folder).await, 1);
     }
 
     #[tokio::test]
@@ -376,41 +375,38 @@ mod tests {
         let (_temp_dirs, maintenance) = create_maintenance(false).await;
         let local_data_folder = &maintenance.local_data_folder;
 
-        write_files(local_data_folder, 3).await;
+        table::write_files(local_data_folder, 3, ROW_COUNT).await;
 
         // The files are the same size, so a target of four files is only reached by a fourth file.
-        let (_version, file_sizes) = local_data_folder
-            .table_version_and_file_sizes(TABLE_NAME)
-            .await
-            .unwrap();
+        let file_sizes = table::file_sizes(local_data_folder).await;
         maintenance.set_optimize_target_file_size_in_bytes(file_sizes[0] * 4);
 
         maintenance.maintain_tables().await;
-        assert_eq!(file_count(local_data_folder).await, 3);
+        assert_eq!(table::file_count(local_data_folder).await, 3);
 
         // The table is checked again with the same target once it has changed.
-        write_files(local_data_folder, 1).await;
+        table::write_files(local_data_folder, 1, ROW_COUNT).await;
         maintenance.maintain_tables().await;
 
-        assert_eq!(file_count(local_data_folder).await, 1);
+        assert_eq!(table::file_count(local_data_folder).await, 1);
     }
 
     #[tokio::test]
     async fn test_maintain_tables_does_not_check_unchanged_table_for_compaction_again() {
         let (_temp_dirs, maintenance) = create_maintenance(false).await;
 
-        write_files(&maintenance.local_data_folder, 3).await;
+        table::write_files(&maintenance.local_data_folder, 3, ROW_COUNT).await;
 
         // The files are not compacted since they are smaller than the default target together.
         maintenance.maintain_tables().await;
-        assert_eq!(file_count(&maintenance.local_data_folder).await, 3);
+        assert_eq!(table::file_count(&maintenance.local_data_folder).await, 3);
 
         // The table is not checked again with a target its files reach together, since it has not
         // changed since it was last checked.
         set_optimize_target_file_size_to_table_size(&maintenance).await;
         maintenance.maintain_tables().await;
 
-        assert_eq!(file_count(&maintenance.local_data_folder).await, 3);
+        assert_eq!(table::file_count(&maintenance.local_data_folder).await, 3);
     }
 
     #[tokio::test]
@@ -420,7 +416,7 @@ mod tests {
             .set_transfer_batch_size_in_bytes(Some(1))
             .unwrap();
 
-        write_files(&maintenance.local_data_folder, 1).await;
+        table::write_files(&maintenance.local_data_folder, 1, ROW_COUNT).await;
         maintenance.maintain_tables().await;
 
         assert_transferred(&temp_dirs, &maintenance).await;
@@ -433,7 +429,7 @@ mod tests {
             .set_transfer_batch_size_in_bytes(Some(1))
             .unwrap();
 
-        write_files(&maintenance.local_data_folder, 1).await;
+        table::write_files(&maintenance.local_data_folder, 1, ROW_COUNT).await;
 
         // Optimizing with a target of zero fails, so the table cannot be compacted.
         maintenance.set_optimize_target_file_size_in_bytes(0);
@@ -449,14 +445,14 @@ mod tests {
             .set_transfer_batch_size_in_bytes(Some(1))
             .unwrap();
 
-        write_files(&maintenance.local_data_folder, 3).await;
+        table::write_files(&maintenance.local_data_folder, 3, ROW_COUNT).await;
         set_optimize_target_file_size_to_table_size(&maintenance).await;
 
         maintenance.cancellation_token.cancel();
         maintenance.maintain_tables().await;
 
         // The table should not be compacted or transferred since the maintenance was cancelled.
-        assert_eq!(file_count(&maintenance.local_data_folder).await, 3);
+        assert_eq!(table::file_count(&maintenance.local_data_folder).await, 3);
     }
 
     // Tests for set_transfer_batch_size_in_bytes().
@@ -480,9 +476,13 @@ mod tests {
     async fn create_maintenance(with_remote_data_folder: bool) -> ([TempDir; 2], Arc<Maintenance>) {
         let temp_dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
 
-        let local_data_folder = create_data_folder_with_table(&temp_dirs[0]).await;
+        let local_data_folder = Arc::new(
+            data_folder::local_file_system_data_folder_with_table(temp_dirs[0].path()).await,
+        );
         let maybe_remote_data_folder = if with_remote_data_folder {
-            Some(create_data_folder_with_table(&temp_dirs[1]).await)
+            Some(Arc::new(
+                data_folder::local_file_system_data_folder_with_table(temp_dirs[1].path()).await,
+            ))
         } else {
             None
         };
@@ -509,47 +509,15 @@ mod tests {
         (temp_dirs, maintenance)
     }
 
-    /// Open a data folder in `temp_dir` and create the table created by [`table::TABLE_SQL`] in it.
-    async fn create_data_folder_with_table(temp_dir: &TempDir) -> Arc<DataFolder> {
-        let data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
-
-        data_folder
-            .create_table(&table::table_metadata())
-            .await
-            .unwrap();
-
-        Arc::new(data_folder)
-    }
-
-    /// Write `count` files with a batch of [`ROW_COUNT`] rows each to the table created by
-    /// [`table::TABLE_SQL`] in `data_folder`.
-    async fn write_files(data_folder: &DataFolder, count: usize) {
-        for _ in 0..count {
-            data_folder
-                .write_record_batches(
-                    TABLE_NAME,
-                    &[table::table_record_batch(ROW_COUNT)],
-                    HashSet::new(),
-                )
-                .await
-                .unwrap();
-        }
-    }
-
     /// Set the optimize target file size of `maintenance` to the total size of the files in the
     /// table created by [`table::TABLE_SQL`], so the files are compactable together.
     async fn set_optimize_target_file_size_to_table_size(maintenance: &Maintenance) {
-        let (_version, file_sizes) = maintenance
-            .local_data_folder
-            .table_version_and_file_sizes(TABLE_NAME)
-            .await
-            .unwrap();
-
+        let file_sizes = table::file_sizes(&maintenance.local_data_folder).await;
         maintenance.set_optimize_target_file_size_in_bytes(file_sizes.iter().sum());
     }
 
-    /// Assert that the file written by [`write_files()`] has been transferred from the local data
-    /// folder of `maintenance` to the remote data folder in the second [`TempDir`] in `temp_dirs`.
+    /// Assert that the file written by the test has been transferred from the local data folder of
+    /// `maintenance` to the remote data folder in the second [`TempDir`] in `temp_dirs`.
     async fn assert_transferred(temp_dirs: &[TempDir; 2], maintenance: &Maintenance) {
         let remote_data_folder = DataFolder::open_local(temp_dirs[1].path()).await.unwrap();
 
@@ -574,15 +542,5 @@ mod tests {
 
         let first_record_batch = record_batches.first()?;
         Some(compute::concat_batches(&first_record_batch.schema(), &record_batches).unwrap())
-    }
-
-    /// Return the number of files in the table created by [`table::TABLE_SQL`] in `data_folder`.
-    async fn file_count(data_folder: &DataFolder) -> usize {
-        let (_version, file_sizes) = data_folder
-            .table_version_and_file_sizes(TABLE_NAME)
-            .await
-            .unwrap();
-
-        file_sizes.len()
     }
 }
