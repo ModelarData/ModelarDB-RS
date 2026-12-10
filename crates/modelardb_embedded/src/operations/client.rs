@@ -272,10 +272,16 @@ impl Operations for Client {
 
     /// Writes the data in `data` to the table with the name in `table_name`. The node applies the
     /// error bounds of the table to the data. View arrays in `data` are garbage collected before
-    /// they are sent, so data that is not referenced is not sent to the node. If the schema of
-    /// `data` does not match the schema of the table, or the data could not be written to the
-    /// table, [`ModelarDbEmbeddedError`] is returned.
+    /// they are sent, so data that is not referenced is not sent to the node. If `data` is empty,
+    /// the schema of `data` does not match the schema of the table, or the data could not be
+    /// written to the table, [`ModelarDbEmbeddedError`] is returned.
     async fn write(&mut self, table_name: &str, data: RecordBatch) -> Result<()> {
+        if data.num_rows() == 0 {
+            return Err(ModelarDbEmbeddedError::InvalidArgument(
+                "The data is empty.".to_owned(),
+            ));
+        }
+
         // Include the table name in the flight descriptor.
         let flight_descriptor = FlightDescriptor::new_path(vec![table_name.to_owned()]);
         let garbage_collected_data = functions::garbage_collect_view_arrays(data);
