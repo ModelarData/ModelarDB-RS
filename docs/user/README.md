@@ -9,9 +9,8 @@ environment are also provided. Once installed, using ModelarDB is consistent acr
 Builds for `aarch64 macOS`, `x86_64 Windows`, and `x86_64 Linux` are created for each commit to the `main` branch using
 GitHub Actions. As these builds are created for each commit, they are not considered stable release builds. Also, since
 they are built using GitHub Actions, they are only available for 90 days, as this is GitHub's maximum artifact retention
-period for public repositories. The latest builds can be found in the [Artifacts window for the latest Workflow that
-completed
-successfully](https://github.com/ModelarData/ModelarDB-RS/actions/workflows/build-lint-test-and-upload.yml?query=branch%3Amain).
+period for public repositories. The latest builds can be found in the
+[Artifacts window for the latest Workflow that completed successfully](https://github.com/ModelarData/ModelarDB-RS/actions/workflows/build-lint-test-and-upload.yml?query=branch%3Amain).
 
 ## Installation from Source
 
@@ -80,22 +79,23 @@ There are three options available when starting `modelardbd` depending on the de
 has different requirements and supports different features.
 
 1. Start `modelardbd` in edge mode using only local storage - This is a simple and easy-to-use single-node deployment
-   for use cases where a redundant object store is not required, e.g., when testing or experimenting. In edge mode without
-   an object store, data is ingested to and queried from local storage. Thus, `modelardbd` instances in this configuration
-   do not support transferring ingested data to an object store and do not support querying data from the object store. To
-   run `modelardbd` in edge mode using only local storage, simply pass the path to the local folder `modelardbd` should use
-   as its data folder:
+   for use cases where a redundant object store is not required, e.g., when testing or experimenting. In edge mode
+   without an object store, data is ingested to and queried from local storage. Thus, `modelardbd` instances in this
+   configuration do not support transferring ingested data to an object store and do not support querying data from the
+   object store. To run `modelardbd` in edge mode using only local storage, simply pass the path to the local folder
+   `modelardbd` should use as its data folder:
 
-```shell
-modelardbd edge path_to_local_data_folder
-```
+   ```shell
+   modelardbd edge path_to_local_data_folder
+   ```
 
-2. Start `modelardbd` in edge mode in a cluster - An Amazon S3-compatible or Azure Blob Storage object store is required
-   to start `modelardbd` in a cluster. This configuration supports ingesting data to a local folder on the edge, querying
-   the data in the local folder on the edge, and transferring data in the local data folder to the object store.
+2. Start `modelardbd` in edge mode in a cluster - An Amazon S3-compatible or Azure Blob Storage object store is
+   required to start `modelardbd` in a cluster. This configuration supports ingesting data to a local folder on the
+   edge, querying the data in the local folder on the edge, and transferring data in the local data folder to the
+   object store.
 3. Start `modelardbd` in cloud mode in a cluster - As above, an Amazon S3-compatible or Azure Blob Storage object store
-   is required. This configuration supports ingesting data to a local folder in the cloud, transferring data in the local
-   data folder to the object store, and querying the data in the object store in the cloud.
+   is required. This configuration supports ingesting data to a local folder in the cloud, transferring data in the
+   local data folder to the object store, and querying the data in the object store in the cloud.
 
 The following flags (or the corresponding environment variables) must be provided if an Amazon S3-compatible object
 store is used:
