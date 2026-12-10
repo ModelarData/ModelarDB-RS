@@ -160,38 +160,34 @@ MODELARDBD_HOST=0.0.0.0 modelardbd edge path_to_local_data_folder
 
 ### Ingest Data
 
-Before data can be ingested into `modelardbd`, tables must be created. `modelardbd` supports two types of tables,
-standard relational tables created with `CREATE TABLE` statements and time series tables created with `CREATE TIME SERIES TABLE`
-statements. From a user's perspective, a time series table functions like a standard relational table and can be queried
-using SQL. However, the implementation of a time series table is highly optimized for time series and a time series table
-must contain a single column with timestamps, one or more columns with fields (measurements as floating-point values),
-and zero or more columns with tags (metadata as strings). As stated, time series tables can be created using
-`CREATE TIME SERIES TABLE` statements with the column types `TIMESTAMP`, `FIELD`, and `TAG`. For `FIELD`, an error bound
-can optionally be specified in parentheses to enable lossy compression with a per-value error bound. The error bound can
-be absolute or relative, e.g.,`FIELD(1.0)` creates a column with an absolute per-value error bound that allows each value
-to deviate by at most 1.0 while `FIELD(1.0%)` creates a column with a relative per-value error bound that allows each
-value to deviate by at most 1.0%. `FIELD` columns default to an error bound of zero when none is specified. Thus, by
-default lossless compression is used and lossy compression is only used if explicitly requested. If the values in a
-`FIELD` column can be computed from other columns they need not be stored. Instead, if a `FIELD` column is defined using
-the syntax `FIELD AS (expression)`, e.g., `FIELD AS (column_one + column_two)`, the values of the `FIELD` column will be
-the result of the expression. As these generated `FIELD` columns do not store any data, an error bound cannot be defined.
+Before data can be ingested into `modelardbd`, tables must be created with `CREATE TABLE` statements. A table can have
+columns of any type supported by Apache DataFusion, and its data is stored in Apache Parquet files managed by Delta
+Lake. By default, all values are stored losslessly. For columns of type `REAL`, an error bound can be specified to
+enable lossy compression with a per-value error bound. The error bound can be absolute or relative, e.g.,
+`REAL ERROR BOUND 1.0` creates a column with an absolute per-value error bound that allows each value to deviate by at
+most 1.0 while `REAL ERROR BOUND 1.0%` creates a column with a relative per-value error bound that allows each value to
+deviate by at most 1.0%. Error bounds are only supported for `REAL` columns, so columns of type `DOUBLE` are always
+stored losslessly. If the values in a column can be computed from other columns, they do not need to be stored.
+Instead, if a column is defined using the syntax `AS (expression)`, e.g., `REAL AS (column_one + column_two)`, the
+values of the column are computed from the stored columns when the table is queried. As these generated columns do not
+store any data, an error bound cannot be specified for them.
 
-As both `CREATE TIME SERIES TABLE` and `CREATE TABLE` are just SQL statements, both types of tables can be created using
-`modelardb` or programmatically using Apache Arrow Flight. For example, a time series table storing a simple multivariate
-time series with weather data collected at different wind turbines can be created as follows:
+As `CREATE TABLE` is just a SQL statement, tables can be created using `modelardb` or programmatically using Apache
+Arrow Flight. For example, a table storing a simple multivariate time series with weather data collected at different
+wind turbines can be created with the following statement.
 
-```shell
-CREATE TIME SERIES TABLE wind_turbine(timestamp TIMESTAMP, wind_turbine TAG, wind_direction FIELD, wind_speed FIELD(1.0%))
+```sql
+CREATE TABLE wind_turbine(timestamp TIMESTAMP, wind_turbine TEXT, wind_direction REAL, wind_speed REAL ERROR BOUND 1.0%)
 ```
 
-The following example shows how to create the same time series table in Python using Apache Arrow Flight:
+The following example shows how to create the same table in Python using Apache Arrow Flight.
 
 ```python
 from pyarrow import flight
 
 flight_client = flight.FlightClient("grpc://127.0.0.1:9999")
 
-sql = "CREATE TIME SERIES TABLE wind_turbine(timestamp TIMESTAMP, wind_turbine TAG, wind_direction FIELD, wind_speed FIELD(1.0%))"
+sql = "CREATE TABLE wind_turbine(timestamp TIMESTAMP, wind_turbine TEXT, wind_direction REAL, wind_speed REAL ERROR BOUND 1.0%)"
 ticket = flight.Ticket(sql)
 result = flight_client.do_get(ticket)
 
@@ -203,21 +199,29 @@ process for creating a table in a cluster is the same as when creating the table
 instance, as shown above. When the table is created through `modelardbd` in a cluster, the table is automatically
 created in all peer `modelardbd` instances.
 
-After creating a table, data can be ingested into `modelardbd` with `INSERT` in `modelardb`. Be aware that `INSERT`
-statements currently must contain values for all columns but that the values for generated columns will be dropped by
-`modelardbd`. As parsing `INSERT` statements add significant overhead, binary data can also be ingested programmatically
-using Apache Arrow Flight. For example, this Python example ingests three data points into the time series table
-`wind_turbine`:
+After creating a table, data can be ingested into `modelardbd` with `INSERT` in `modelardb`. If a table has generated
+columns, the `INSERT` statement must list the other columns, since the values of the generated columns are computed by
+`modelardbd`. For example, data can be inserted into a table with a generated column as follows.
+
+```sql
+CREATE TABLE wind_turbine_power(timestamp TIMESTAMP, wind_turbine TEXT, wind_speed REAL, power REAL AS (wind_speed * wind_speed * wind_speed))
+INSERT INTO wind_turbine_power (timestamp, wind_turbine, wind_speed) VALUES ('2020-01-01 00:00:00', '1026', 4.0)
+```
+
+As parsing `INSERT` statements adds significant overhead, binary data can also be ingested programmatically using
+Apache Arrow Flight. The data must contain the columns in the table that are not generated, in the same order and with
+the same types as in the table. For example, this Python example ingests three data points into the table
+`wind_turbine`.
 
 ```python
 import pyarrow
 from pyarrow import flight
 
 # Read the data into a PyArrow table.
-timestamp = pyarrow.array([100, 200, 300])
-wind_turbine = pyarrow.array(["1026", "1026", "1026"])
-wind_direction = pyarrow.array([300.0, 300.0, 300.0])
-wind_speed = pyarrow.array([4.0, 4.0, 4.0])
+timestamp = pyarrow.array([100, 200, 300], pyarrow.timestamp("us"))
+wind_turbine = pyarrow.array(["1026", "1026", "1026"], pyarrow.string_view())
+wind_direction = pyarrow.array([300.0, 300.0, 300.0], pyarrow.float32())
+wind_speed = pyarrow.array([4.0, 4.0, 4.0], pyarrow.float32())
 names = ["timestamp", "wind_turbine", "wind_direction", "wind_speed"]
 table = pyarrow.Table.from_arrays([timestamp, wind_turbine, wind_direction, wind_speed], names=names)
 
@@ -230,11 +234,11 @@ writer.close()
 ```
 
 While this example simply ingests three data points from memory, it is simple to extend such that it reads from other
-data sources. For example, [this Python
-script](https://github.com/ModelarData/Utilities/blob/main/Apache-Parquet-Loader/main.py) makes it simple to bulk load
-time series from Apache Parquet files with the same schema by reading the Apache Parquet files, creating a time series
-table that matches their schema if it does not exist, and transferring the data in the Apache Parquet files to `modelardbd`
-using Apache Arrow Flight.
+data sources. For example, 
+[this Python script](https://github.com/ModelarData/Utilities/blob/main/Apache-Parquet-Loader/main.py) makes it simple 
+to bulk load time series from Apache Parquet files with the same schema by reading the Apache Parquet files, creating a 
+table that matches their schema if it does not exist, and transferring the data in the Apache Parquet files to 
+`modelardbd` using Apache Arrow Flight.
 
 Time series can also be ingested into `modelardbd` using
 [Telegraf](https://www.influxdata.com/time-series-platform/telegraf/) with the [Apache Arrow Flight output
@@ -243,14 +247,40 @@ efficiently streamed into `modelardbd` from a large [collection of data
 sources](https://www.influxdata.com/time-series-platform/telegraf/telegraf-input-plugin/) such as
 [MQTT](https://mqtt.org/) and [OPC-UA](https://opcfoundation.org/about/opc-technologies/opc-ua/).
 
+Ingested data is first kept in memory in a buffer for each table. A table's buffer is written to the table when it
+reaches the size set by `--buffer-size-threshold`, when the memory set by `--ingested-reserved-memory` is full, when the
+data is flushed, or when `modelardbd` is shut down. If the write-ahead log is enabled, ingested data is also written
+to it before it is buffered, so the data in the buffers is not lost if `modelardbd` crashes. Queries currently only
+return the data that has been written to the tables and not the data that is still in the buffers. This applies to
+data ingested with both `INSERT` and Apache Arrow Flight. To query data right after it has been ingested, flush it
+first using `\f` in `modelardb` or the `FlushMemory` action in Apache Arrow Flight.
+
 It should be noted that the ingested data is only transferred to the remote object store when `modelardbd` is deployed
 in edge mode in a cluster or in cloud mode in a cluster. When `modelardbd` is deployed in edge mode without a cluster,
 the ingested data is only stored in local storage.
 
 When writing rows, `modelardbd` behaves like any other RDBMS writing to a table without a primary key or unique
-constraint. Every row that is written is stored, whether it is written with `INSERT` or Apache Arrow Flight, and this
-applies to both standard relational tables and time series tables. Thus, if multiple rows with the same timestamp and
-tags are written to a time series table, all of them are stored and returned by queries, just like any other RDBMS.
+constraint. Every row that is written is stored, whether it is written with `INSERT` or Apache Arrow Flight. Thus, if
+multiple identical rows are written to a table, all of them are stored and returned by queries, just like any other
+RDBMS.
+
+### Bulk Load Data
+
+`modelardbb` imports data from Apache Parquet files into an existing table in a data folder and exports data from a
+table in a data folder to Apache Parquet files. As `modelardbb` reads from and writes to the data folder directly,
+`modelardbd` does not need to be running.
+
+```shell
+modelardbb import path_to_parquet_folder path_to_local_data_folder wind_turbine
+modelardbb export path_to_local_data_folder path_to_parquet_folder wind_turbine
+```
+
+The Apache Parquet files must contain the columns in the table that are not generated, with the same names and types as
+in the table. Timestamps in seconds or milliseconds are cast to microseconds and `Float16` values are cast to `Float32`,
+but other types are not cast. Thus, `Float64` values can only be imported into `DOUBLE` columns. To import them into a
+`REAL` column, e.g., to use an error bound, convert them to `Float32` first. Only the data that `modelardbd` has written
+to its tables is exported, not the data it still has in memory. When `modelardbb` is used with the data folder of a
+running `modelardbd` instance, the same rules apply as for `modelardb_embedded` described below.
 
 ### Execute Queries
 
