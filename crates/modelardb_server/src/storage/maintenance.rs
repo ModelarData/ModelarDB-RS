@@ -101,14 +101,15 @@ impl Maintenance {
         })
     }
 
-    /// Stop the periodic maintenance. A table that is being maintained when this is called is
-    /// finished first, so a transfer is never stopped between writing to the remote data folder and
-    /// removing the files from the local data folder. If this is called again while the periodic
-    /// maintenance is stopping, the call also waits for it to stop.
+    /// Stop the periodic maintenance and reject tables being optimized or transferred on request
+    /// from then on. A table that is being maintained when this is called is finished first, so a
+    /// transfer is never stopped between writing to the remote data folder and removing the files
+    /// from the local data folder. If this is called again while the maintenance is stopping, the
+    /// call also waits for it to stop.
     pub(super) async fn stop(&self) {
         self.cancellation_token.cancel();
 
-        // The lock is held while waiting for the task, so concurrent calls wait for it to finish
+        // The lock is held while waiting, so concurrent calls wait for the maintenance to stop
         // instead of returning while a table is still being maintained.
         let mut maybe_task = self.maybe_task.lock().await;
 
@@ -116,6 +117,13 @@ impl Maintenance {
             && let Err(error) = task.await
         {
             error!("The periodic maintenance stopped due to: {error}");
+        }
+
+        // The maintenance lock of each table is taken once to wait for the tables that are being
+        // optimized or transferred on request. They are not maintained after this, since the token
+        // is checked after the lock is taken.
+        for table_state in self.table_states.all() {
+            let _maintenance = table_state.maintenance.lock().await;
         }
     }
 
@@ -130,6 +138,8 @@ impl Maintenance {
     ) -> Result<()> {
         let table_state = self.table_states.get(table_name)?;
         let _maintenance = table_state.maintenance.lock().await;
+
+        self.check_is_not_stopped()?;
 
         if table_state.is_dropped() {
             return Err(table_does_not_exist_error(table_name));
@@ -151,6 +161,8 @@ impl Maintenance {
         for table_state in self.table_states.all() {
             let _maintenance = table_state.maintenance.lock().await;
 
+            self.check_is_not_stopped()?;
+
             if !table_state.is_dropped() {
                 data_transfer
                     .transfer_table(&table_state.table_metadata.name)
@@ -159,6 +171,18 @@ impl Maintenance {
         }
 
         Ok(())
+    }
+
+    /// Return [`ModelarDbServerError`] if the maintenance has been stopped with
+    /// [`Maintenance::stop()`], otherwise return [`Ok`].
+    fn check_is_not_stopped(&self) -> Result<()> {
+        if self.cancellation_token.is_cancelled() {
+            Err(ModelarDbServerError::InvalidState(
+                "Tables cannot be maintained since the storage engine is closed.".to_owned(),
+            ))
+        } else {
+            Ok(())
+        }
     }
 
     /// Check each table in the local data folder for compaction and transfer as described in
@@ -321,6 +345,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_optimize_table_after_stop() {
+        let (_temp_dirs, maintenance) = create_maintenance(false).await;
+        maintenance.stop().await;
+
+        let result = maintenance.optimize_table(TABLE_NAME, None).await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Invalid State Error: Tables cannot be maintained since the storage engine is closed."
+        );
+    }
+
+    #[tokio::test]
     async fn test_optimize_missing_table() {
         let (_temp_dirs, maintenance) = create_maintenance(false).await;
 
@@ -343,6 +380,21 @@ mod tests {
         maintenance.transfer().await.unwrap();
 
         assert_transferred(&temp_dirs, &maintenance).await;
+    }
+
+    #[tokio::test]
+    async fn test_transfer_after_stop() {
+        let (_temp_dirs, maintenance) = create_maintenance(true).await;
+        table::write_files(&maintenance.local_data_folder, 1, ROW_COUNT).await;
+        maintenance.stop().await;
+
+        let result = maintenance.transfer().await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Invalid State Error: Tables cannot be maintained since the storage engine is closed."
+        );
+        assert_eq!(table::file_count(&maintenance.local_data_folder).await, 1);
     }
 
     #[tokio::test]
