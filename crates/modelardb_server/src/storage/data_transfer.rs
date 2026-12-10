@@ -142,6 +142,7 @@ impl DataTransfer {
 mod tests {
     use super::*;
 
+    use modelardb_test::data_folder;
     use modelardb_test::table::{self, TABLE_NAME};
     use tempfile::TempDir;
 
@@ -152,7 +153,7 @@ mod tests {
     async fn test_transfer_table_when_files_reach_transfer_batch_size() {
         let (_temp_dirs, data_transfer) = create_data_transfer_with_files(2).await;
 
-        let file_sizes = file_sizes(&data_transfer.local_data_folder).await;
+        let file_sizes = table::file_sizes(&data_transfer.local_data_folder).await;
         data_transfer.set_transfer_batch_size_in_bytes(Some(file_sizes.iter().sum()));
 
         data_transfer
@@ -171,7 +172,7 @@ mod tests {
     async fn test_do_not_transfer_table_when_files_are_below_transfer_batch_size() {
         let (_temp_dirs, data_transfer) = create_data_transfer_with_files(2).await;
 
-        let file_sizes = file_sizes(&data_transfer.local_data_folder).await;
+        let file_sizes = table::file_sizes(&data_transfer.local_data_folder).await;
         data_transfer.set_transfer_batch_size_in_bytes(Some(file_sizes.iter().sum::<u64>() + 1));
 
         data_transfer
@@ -192,7 +193,7 @@ mod tests {
 
         data_transfer.set_transfer_batch_size_in_bytes(None);
 
-        let file_sizes = file_sizes(&data_transfer.local_data_folder).await;
+        let file_sizes = table::file_sizes(&data_transfer.local_data_folder).await;
         data_transfer
             .transfer_table_if_needed(TABLE_NAME, &file_sizes)
             .await
@@ -252,50 +253,20 @@ mod tests {
     /// with [`ROW_COUNT`] rows each.
     async fn create_data_transfer_with_files(file_count: usize) -> ([TempDir; 2], DataTransfer) {
         let local_temp_dir = tempfile::tempdir().unwrap();
-        let local_data_folder =
-            Arc::new(DataFolder::open_local(local_temp_dir.path()).await.unwrap());
+        let local_data_folder = Arc::new(
+            data_folder::local_file_system_data_folder_with_table(local_temp_dir.path()).await,
+        );
 
         let remote_temp_dir = tempfile::tempdir().unwrap();
         let remote_data_folder = Arc::new(
-            DataFolder::open_local(remote_temp_dir.path())
-                .await
-                .unwrap(),
+            data_folder::local_file_system_data_folder_with_table(remote_temp_dir.path()).await,
         );
 
-        let table_metadata = table::table_metadata();
-        local_data_folder
-            .create_table(&table_metadata)
-            .await
-            .unwrap();
-        remote_data_folder
-            .create_table(&table_metadata)
-            .await
-            .unwrap();
-
-        for _ in 0..file_count {
-            local_data_folder
-                .write_record_batches(
-                    TABLE_NAME,
-                    &[table::table_record_batch(ROW_COUNT)],
-                    HashSet::new(),
-                )
-                .await
-                .unwrap();
-        }
+        table::write_files(&local_data_folder, file_count, ROW_COUNT).await;
 
         let data_transfer = DataTransfer::new(local_data_folder, remote_data_folder, None);
 
         ([local_temp_dir, remote_temp_dir], data_transfer)
-    }
-
-    /// Return the size of each file in the table in `data_folder`.
-    async fn file_sizes(data_folder: &DataFolder) -> Vec<u64> {
-        let (_version, file_sizes) = data_folder
-            .table_version_and_file_sizes(TABLE_NAME)
-            .await
-            .unwrap();
-
-        file_sizes
     }
 
     /// Return the number of rows in the table in `data_folder`.
