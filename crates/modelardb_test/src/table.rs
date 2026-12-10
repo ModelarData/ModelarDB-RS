@@ -16,6 +16,7 @@
 //! Implementation of table-related functions and constants used throughout ModelarDB for testing
 //! purposes.
 
+use std::collections::HashSet;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::Arc;
 
@@ -29,6 +30,7 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType};
 use datafusion::prelude::col;
+use modelardb_storage::data_folder::DataFolder;
 use modelardb_types::types::{
     ArrowTimestamp, ArrowValue, ColumnMetadata, ErrorBound, GeneratedColumn, TableMetadata,
     Timestamp, TimestampArray, Value, ValueArray,
@@ -137,6 +139,32 @@ pub fn table_record_batch(row_count: usize) -> RecordBatch {
         ],
     )
     .unwrap()
+}
+
+/// Write `file_count` files with `row_count` rows each to the table created by [`TABLE_SQL`] in
+/// `data_folder`. Each file is written in its own commit.
+pub async fn write_files(data_folder: &DataFolder, file_count: usize, row_count: usize) {
+    for _ in 0..file_count {
+        data_folder
+            .write_record_batches(TABLE_NAME, &[table_record_batch(row_count)], HashSet::new())
+            .await
+            .unwrap();
+    }
+}
+
+/// Return the number of files in the table created by [`TABLE_SQL`] in `data_folder`.
+pub async fn file_count(data_folder: &DataFolder) -> usize {
+    file_sizes(data_folder).await.len()
+}
+
+/// Return the size of each file in the table created by [`TABLE_SQL`] in `data_folder`.
+pub async fn file_sizes(data_folder: &DataFolder) -> Vec<u64> {
+    let (_version, file_sizes) = data_folder
+        .table_version_and_file_sizes(TABLE_NAME)
+        .await
+        .unwrap();
+
+    file_sizes
 }
 
 /// Return the names of the files and folders in the folder of the table created by [`TABLE_SQL`]
