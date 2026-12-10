@@ -17,10 +17,11 @@
 //! transfers their data to the remote data folder if one is given. A task does this periodically
 //! until the maintenance is stopped.
 
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use modelardb_storage::data_folder::DataFolder;
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::error;
@@ -102,17 +103,16 @@ impl Maintenance {
 
     /// Stop the periodic maintenance. A table that is being maintained when this is called is
     /// finished first, so a transfer is never stopped between writing to the remote data folder and
-    /// removing the files from the local data folder.
+    /// removing the files from the local data folder. If this is called again while the periodic
+    /// maintenance is stopping, the call also waits for it to stop.
     pub(super) async fn stop(&self) {
         self.cancellation_token.cancel();
 
-        let maybe_task = self
-            .maybe_task
-            .lock()
-            .expect("Mutex should not be poisoned.")
-            .take();
+        // The lock is held while waiting for the task, so concurrent calls wait for it to finish
+        // instead of returning while a table is still being maintained.
+        let mut maybe_task = self.maybe_task.lock().await;
 
-        if let Some(task) = maybe_task
+        if let Some(task) = maybe_task.take()
             && let Err(error) = task.await
         {
             error!("The periodic maintenance stopped due to: {error}");
@@ -304,7 +304,7 @@ mod tests {
         maintenance.stop().await;
 
         assert!(maintenance.cancellation_token.is_cancelled());
-        assert!(maintenance.maybe_task.lock().unwrap().is_none());
+        assert!(maintenance.maybe_task.lock().await.is_none());
     }
 
     // Tests for optimize_table().
