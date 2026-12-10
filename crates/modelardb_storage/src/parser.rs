@@ -24,7 +24,7 @@ use std::result::Result as StdResult;
 use std::sync::Arc;
 
 use arrow::datatypes::TimeUnit;
-use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Field, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::{DFSchema, DataFusionError, TableReference, ToDFSchema};
 use datafusion::config::ConfigOptions;
 use datafusion::execution::context::ExecutionProps;
@@ -37,14 +37,13 @@ use datafusion::physical_expr::planner;
 use datafusion::sql::planner::{ContextProvider, PlannerContext, SqlToRel};
 use modelardb_types::functions::{byte_unit_multiplier, normalize_name}; // Fully imported to not conflict.
 use modelardb_types::types::{
-    ArrowTimestamp, ArrowValue, ErrorBound, GeneratedColumn, MAX_RETENTION_PERIOD_IN_SECONDS,
-    TimeSeriesTableMetadata,
+    ColumnMetadata, ErrorBound, GeneratedColumn, MAX_RETENTION_PERIOD_IN_SECONDS, TableMetadata,
 };
 use sqlparser::ast::{
-    CascadeOption, ColumnDef, ColumnOption, ColumnOptionDef, CreateTable, CreateTableOptions,
-    DataType as SQLDataType, Expr, GeneratedAs, HiveDistributionStyle, Ident, ObjectName,
-    ObjectNamePart, ObjectType, Query, Setting, Statement, TimezoneInfo, Truncate,
-    TruncateIdentityOption, TruncateTableTarget, Value, ValueWithSpan,
+    CascadeOption, ColumnDef, ColumnOption, CreateTable, CreateTableOptions, Expr, GeneratedAs,
+    GeneratedExpressionMode, HiveDistributionStyle, Ident, ObjectName, ObjectNamePart, ObjectType,
+    Query, Setting, Statement, Truncate, TruncateIdentityOption, TruncateTableTarget, Value,
+    ValueWithSpan,
 };
 use sqlparser::dialect::{Dialect, GenericDialect};
 use sqlparser::keywords::{ALL_KEYWORDS, Keyword};
@@ -59,9 +58,7 @@ use crate::error::{ModelarDbStorageError, Result};
 #[derive(Debug)]
 pub enum ModelarDbStatement {
     /// CREATE TABLE.
-    CreateNormalTable { name: String, schema: Schema },
-    /// CREATE TIME SERIES TABLE.
-    CreateTimeSeriesTable(Arc<TimeSeriesTableMetadata>),
+    CreateTable(Arc<TableMetadata>),
     /// INSERT, EXPLAIN, SELECT.
     Statement(Statement),
     /// INCLUDE addresses SELECT.
@@ -78,8 +75,8 @@ pub enum ModelarDbStatement {
 
 /// Tokenizes and parses the SQL statement in `sql` and returns its parsed representation in the form
 /// of a [`ModelarDbStatement`]. Returns a [`ModelarDbStorageError`] if `sql` is empty, contains
-/// multiple statements, or the statement is unsupported. Currently, CREATE TABLE, CREATE TIME SERIES
-/// TABLE, INSERT, EXPLAIN, INCLUDE, SELECT, TRUNCATE, DROP TABLE, VACUUM, and OPTIMIZE are supported.
+/// multiple statements, or the statement is unsupported. Currently, CREATE TABLE, INSERT, EXPLAIN,
+/// INCLUDE, SELECT, TRUNCATE, DROP TABLE, VACUUM, and OPTIMIZE are supported.
 pub fn tokenize_and_parse_sql_statement(sql_statement: &str) -> Result<ModelarDbStatement> {
     let mut statements = Parser::parse_sql(&ModelarDbDialect::new(), sql_statement)?;
 
@@ -195,12 +192,16 @@ pub fn tokenize_and_parse_sql_expression(
         .map_err(|error| error.into())
 }
 
-/// SQL dialect that extends `sqlparsers's` [`GenericDialect`] with support for parsing CREATE TIME
-/// SERIES TABLE table_name DDL statements, INCLUDE 'address'\[, 'address'\]+ DQL statements,
-/// VACUUM \[CLUSTER\] \[table_name\[, table_name\]+\] \[RETAIN num_seconds\] statements,
-/// OPTIMIZE \[CLUSTER\] \[table_name\[, table_name\]+\] \[TARGET num_bytes\[unit\]\] statements, and
-/// TRUNCATE \[CLUSTER\] table_name\[, table_name\]+ statements. `unit` is an optional, case-insensitive
-/// byte unit (B, K, KB, KiB, M, MB, MiB, G, GB, GiB, T, TB, or TiB) that `num_bytes` is multiplied by.
+/// SQL dialect that extends `sqlparser's` [`GenericDialect`] with support for parsing the following
+/// column options and statements:
+/// * ERROR BOUND value\[%\] and AS (expression) column options in CREATE TABLE
+/// * INCLUDE 'address'\[, 'address'\]+ SELECT
+/// * VACUUM \[CLUSTER\] \[table_name\[, table_name\]+\] \[RETAIN num_seconds\]
+/// * OPTIMIZE \[CLUSTER\] \[table_name\[, table_name\]+\] \[TARGET num_bytes\[unit\]\]
+/// * TRUNCATE \[CLUSTER\] table_name\[, table_name\]+
+///
+/// `unit` is an optional, case-insensitive byte unit (B, K, KB, KiB, M, MB, MiB, G, GB, GiB, T, TB,
+/// or TiB) that `num_bytes` is multiplied by.
 #[derive(Debug)]
 struct ModelarDbDialect {
     /// Dialect to use for identifying identifiers.
@@ -212,134 +213,6 @@ impl ModelarDbDialect {
         Self {
             dialect: GenericDialect {},
         }
-    }
-
-    /// Return [`true`] if the token stream starts with CREATE TIME SERIES TABLE, otherwise
-    /// [`false`] is returned. The method does not consume tokens.
-    fn next_tokens_are_create_time_series_table(&self, parser: &Parser) -> bool {
-        // CREATE.
-        if let Token::Word(word) = parser.peek_nth_token(0).token
-            && word.keyword == Keyword::CREATE
-        {
-            // TIME.
-            if let Token::Word(word) = parser.peek_nth_token(1).token
-                && word.value.to_uppercase() == "TIME"
-            {
-                // SERIES.
-                if let Token::Word(word) = parser.peek_nth_token(2).token
-                    && word.value.to_uppercase() == "SERIES"
-                {
-                    // TABLE.
-                    if let Token::Word(word) = parser.peek_nth_token(3).token
-                        && word.keyword == Keyword::TABLE
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    /// Parse CREATE TIME SERIES TABLE table_name DDL statements to a [`Statement::CreateTable`]. A
-    /// [`ParserError`] is returned if the column names and the column types cannot be parsed.
-    fn parse_create_time_series_table(
-        &self,
-        parser: &mut Parser,
-    ) -> StdResult<Statement, ParserError> {
-        // CREATE TIME SERIES TABLE.
-        parser.expect_keyword(Keyword::CREATE)?;
-        self.expect_word_value(parser, "TIME")?;
-        self.expect_word_value(parser, "SERIES")?;
-        parser.expect_keyword(Keyword::TABLE)?;
-        let table_name = self.parse_word_value(parser)?;
-
-        // (column name and column type*).
-        let columns = self.parse_columns(parser)?;
-
-        // Return Statement::CreateTable with the extracted information.
-        let name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(table_name))]);
-        Ok(Self::new_create_time_series_table_statement(name, columns))
-    }
-
-    /// Parse (column name and type*) to a [`Vec<ColumnDef>`]. A [`ParserError`] is returned if the
-    /// column names and the column types cannot be parsed.
-    fn parse_columns(&self, parser: &mut Parser) -> StdResult<Vec<ColumnDef>, ParserError> {
-        let mut columns = vec![];
-        let mut parsed_all_columns = false;
-        parser.expect_token(&Token::LParen)?;
-
-        while !parsed_all_columns {
-            let name = self.parse_word_value(parser)?;
-            let data_type = self.parse_word_value(parser)?;
-            let mut options = vec![];
-
-            let data_type = match data_type.to_uppercase().as_str() {
-                "TIMESTAMP" => SQLDataType::Timestamp(None, TimezoneInfo::None),
-                "FIELD" => {
-                    if parser.peek_token() == Token::LParen {
-                        // An error bound is given for the field column.
-                        parser.expect_token(&Token::LParen)?;
-                        let error_bound = self.parse_positive_literal_f32(parser)?;
-                        let is_relative = parser.consume_token(&Token::Mod);
-                        parser.expect_token(&Token::RParen)?;
-
-                        // The error bound is zero by default so there is no need to store zero.
-                        if error_bound > 0.0 {
-                            options.push(Self::new_error_bound_column_option_def(
-                                error_bound,
-                                is_relative,
-                            ));
-                        }
-                    } else if let Token::Word(_) = parser.peek_nth_token(0).token {
-                        // An expression to generate the field is given.
-                        self.expect_word_value(parser, "AS")?;
-
-                        parser.expect_token(&Token::LParen)?;
-                        let option = ColumnOption::Generated {
-                            generated_as: GeneratedAs::Always,
-                            sequence_options: None,
-                            generation_expr: Some(parser.parse_expr()?),
-                            generation_expr_mode: None,
-                            generated_keyword: false,
-                        };
-                        parser.expect_token(&Token::RParen)?;
-
-                        options.push(ColumnOptionDef { name: None, option });
-                    }
-
-                    SQLDataType::Real
-                }
-                "TAG" => SQLDataType::Text,
-                column_type => {
-                    return Err(ParserError::ParserError(format!(
-                        "Expected TIMESTAMP, FIELD, or TAG, found: {column_type}."
-                    )));
-                }
-            };
-
-            columns.push(Self::new_column_def(name.as_str(), data_type, options));
-
-            if parser.peek_token() == Token::RParen {
-                parser.expect_token(&Token::RParen)?;
-                parsed_all_columns = true;
-            } else {
-                parser.expect_token(&Token::Comma)?;
-            }
-        }
-
-        Ok(columns)
-    }
-
-    /// Return [`Ok`] if the next [`Token`] is a [`Token::Word`] with the value `expected`,
-    /// otherwise a [`ParserError`] is returned.
-    fn expect_word_value(&self, parser: &mut Parser, expected: &str) -> StdResult<(), ParserError> {
-        if let Ok(string) = self.parse_word_value(parser)
-            && string.to_uppercase() == expected.to_uppercase()
-        {
-            return Ok(());
-        }
-        parser.expected(expected, parser.peek_token())
     }
 
     /// Return its value as a [`String`] if the next [`Token`] is a [`Token::SingleQuotedString`],
@@ -362,6 +235,16 @@ impl ModelarDbDialect {
         }
     }
 
+    /// Return [`Ok`] if the next [`Token`] is a [`Token::Word`] with the value `expected`,
+    /// ignoring case, otherwise a [`ParserError`] is returned.
+    fn expect_word_value(&self, parser: &mut Parser, expected: &str) -> StdResult<(), ParserError> {
+        let token_with_location = parser.next_token();
+        match &token_with_location.token {
+            Token::Word(word) if word.value.eq_ignore_ascii_case(expected) => Ok(()),
+            _ => parser.expected(expected, token_with_location),
+        }
+    }
+
     /// Return its value as a [`f32`] if the next [`Token`] is a [`Token::Number`], otherwise a
     /// [`ParserError`] is returned.
     fn parse_positive_literal_f32(&self, parser: &mut Parser) -> StdResult<f32, ParserError> {
@@ -376,114 +259,68 @@ impl ModelarDbDialect {
         }
     }
 
-    /// Create a new [`ColumnDef`] with the provided `column_name`, `data_type`, and `options`.
-    fn new_column_def(
-        column_name: &str,
-        data_type: SQLDataType,
-        options: Vec<ColumnOptionDef>,
-    ) -> ColumnDef {
-        ColumnDef {
-            name: Ident::new(column_name),
-            data_type,
-            options,
-        }
+    /// Return [`true`] if the token stream starts with ERROR BOUND, otherwise [`false`] is
+    /// returned. The method does not consume tokens.
+    fn next_tokens_are_error_bound(&self, parser: &Parser) -> bool {
+        // ERROR BOUND. BOUND is not a keyword in sqlparser, so the value of the word is compared.
+        parser.peek_keyword(Keyword::ERROR)
+            && matches!(
+                parser.peek_nth_token(1).token,
+                Token::Word(word) if word.value.eq_ignore_ascii_case("BOUND")
+            )
     }
 
-    /// Create a new [`ColumnOptionDef`] with the provided `error_bound`.
-    fn new_error_bound_column_option_def(error_bound: f32, is_relative: bool) -> ColumnOptionDef {
-        // An error bound column option does not exist so ColumnOption::DialectSpecific and
-        // Token::Number is used. Token::Number's bool should be the number when cast to a bool.
-        ColumnOptionDef {
-            name: None,
-            option: ColumnOption::DialectSpecific(vec![Token::Number(
-                error_bound.to_string(),
-                is_relative,
-            )]),
+    /// Parse ERROR BOUND value\[%\] to a [`ColumnOption::DialectSpecific`] with the error bound. A
+    /// [`ParserError`] is returned if ERROR BOUND is typed incorrectly or the value is not a
+    /// literal float.
+    fn parse_error_bound(&self, parser: &mut Parser) -> StdResult<ColumnOption, ParserError> {
+        // ERROR BOUND.
+        parser.expect_keyword(Keyword::ERROR)?;
+        self.expect_word_value(parser, "BOUND")?;
+
+        // value[%].
+        let error_bound_value = self.parse_positive_literal_f32(parser)?;
+        let is_relative = parser.consume_token(&Token::Mod);
+
+        // ColumnOption::DialectSpecific is used as a substitute since sqlparser does not have a
+        // column option for error bounds. It contains the parsed tokens, so it is displayed as the
+        // SQL it was parsed from, and tokens_to_error_bound() extracts the error bound again.
+        let mut tokens = vec![
+            Token::make_keyword("ERROR"),
+            Token::make_word("BOUND", None),
+            Token::Number(error_bound_value.to_string(), false),
+        ];
+
+        if is_relative {
+            tokens.push(Token::Mod);
         }
+
+        Ok(ColumnOption::DialectSpecific(tokens))
     }
 
-    /// Create a new [`Statement::CreateTable`] with the provided `table_name` and `columns`, and
-    /// with `iceberg` set to `true` for a "TimeSeriesTable". As sqlparser's CreateTable does not
-    /// support time series tables, Iceberg is set to true as the SQL command was CREATE TIME SERIES
-    /// TABLE.
-    fn new_create_time_series_table_statement(
-        table_name: ObjectName,
-        columns: Vec<ColumnDef>,
-    ) -> Statement {
-        // Designed to match the Statement::CreateTable created by sqlparser for CREATE TABLE as
-        // closely as possible so semantic checks can be shared.
-        Statement::CreateTable(CreateTable {
-            or_replace: false,
-            temporary: false,
-            external: false,
-            dynamic: false,
-            global: None,
-            if_not_exists: false,
-            transient: false,
-            volatile: false,
-            iceberg: true,
-            snapshot: false,
-            name: table_name,
-            columns,
-            constraints: vec![],
-            hive_distribution: HiveDistributionStyle::NONE,
-            hive_formats: None,
-            table_options: CreateTableOptions::None,
-            file_format: None,
-            location: None,
-            query: None,
-            without_rowid: false,
-            like: None,
-            clone: None,
-            version: None,
-            comment: None,
-            on_commit: None,
-            on_cluster: None,
-            primary_key: None,
-            order_by: None,
-            partition_by: None,
-            cluster_by: None,
-            clustered_by: None,
-            inherits: None,
-            partition_of: None,
-            for_values: None,
-            strict: false,
-            copy_grants: false,
-            enable_schema_evolution: None,
-            change_tracking: None,
-            data_retention_time_in_days: None,
-            max_data_extension_time_in_days: None,
-            default_ddl_collation: None,
-            with_aggregation_policy: None,
-            with_row_access_policy: None,
-            with_storage_lifecycle_policy: None,
-            with_tags: None,
-            external_volume: None,
-            base_location: None,
-            catalog: None,
-            catalog_sync: None,
-            storage_serialization_policy: None,
-            target_lag: None,
-            warehouse: None,
-            refresh_mode: None,
-            initialize: None,
-            require_user: false,
-            diststyle: None,
-            distkey: None,
-            sortkey: None,
-            backup: None,
+    /// Return [`true`] if the token stream starts with AS (, otherwise [`false`] is returned. The
+    /// method does not consume tokens.
+    fn next_tokens_are_generated_as(&self, parser: &Parser) -> bool {
+        // AS (.
+        parser.peek_keyword(Keyword::AS) && parser.peek_nth_token(1).token == Token::LParen
+    }
+
+    /// Parse AS (expression) to a [`ColumnOption::Generated`], the same as GENERATED ALWAYS AS
+    /// (expression). A [`ParserError`] is returned if the expression cannot be parsed.
+    fn parse_generated_as(&self, parser: &mut Parser) -> StdResult<ColumnOption, ParserError> {
+        // AS (expression).
+        parser.expect_keyword(Keyword::AS)?;
+        parser.expect_token(&Token::LParen)?;
+        let generation_expr = parser.parse_expr()?;
+        parser.expect_token(&Token::RParen)?;
+
+        Ok(ColumnOption::Generated {
+            generated_as: GeneratedAs::Always,
+            sequence_options: None,
+            generation_expr: Some(generation_expr),
+            generation_expr_mode: None,
+            generated_keyword: false,
         })
-    }
-
-    /// Return [`true`] if the token stream starts with INCLUDE, otherwise [`false`] is returned.
-    /// The method does not consume tokens.
-    fn next_token_is_include(&self, parser: &Parser) -> bool {
-        // INCLUDE.
-        if let Token::Word(word) = parser.peek_nth_token(0).token {
-            word.keyword == Keyword::INCLUDE
-        } else {
-            false
-        }
     }
 
     /// Parse INCLUDE address to a [`Value`] containing the address. A [`ParserError`] is returned
@@ -513,17 +350,6 @@ impl ModelarDbDialect {
         Ok(statement)
     }
 
-    /// Return [`true`] if the token stream starts with VACUUM, otherwise [`false`] is returned.
-    /// The method does not consume tokens.
-    fn next_token_is_vacuum(&self, parser: &Parser) -> bool {
-        // VACUUM.
-        if let Token::Word(word) = parser.peek_nth_token(0).token {
-            word.keyword == Keyword::VACUUM
-        } else {
-            false
-        }
-    }
-
     /// Parse VACUUM \[CLUSTER\] \[table_name\[, table_name\]+\] \[RETAIN num_seconds\] to a
     /// [`Statement::DropSecret`] with the table names in the `name` field, the cluster flag in
     /// the `if_exists` field, and the optional retention period in the `storage_specifier` field.
@@ -536,14 +362,7 @@ impl ModelarDbDialect {
         parser.expect_keyword(Keyword::VACUUM)?;
 
         // If the next token is CLUSTER, consume it and set the flag to vacuum the entire cluster.
-        let vacuum_cluster = if let Token::Word(word) = parser.peek_nth_token(0).token
-            && word.keyword == Keyword::CLUSTER
-        {
-            parser.expect_keyword(Keyword::CLUSTER)?;
-            true
-        } else {
-            false
-        };
+        let vacuum_cluster = parser.parse_keyword(Keyword::CLUSTER);
 
         // If the next token is a word that is not RETAIN, attempt to parse table names.
         let table_names = if let Token::Word(word) = parser.peek_nth_token(0).token
@@ -555,11 +374,7 @@ impl ModelarDbDialect {
         };
 
         // If the next token is RETAIN, attempt to parse the retention period in seconds.
-        let maybe_retention_period_in_seconds = if let Token::Word(word) =
-            parser.peek_nth_token(0).token
-            && word.keyword == Keyword::RETAIN
-        {
-            parser.expect_keyword(Keyword::RETAIN)?;
+        let maybe_retention_period_in_seconds = if parser.parse_keyword(Keyword::RETAIN) {
             let retention_period_in_seconds = self.parse_unsigned_literal_u64(parser)?;
 
             if retention_period_in_seconds > MAX_RETENTION_PERIOD_IN_SECONDS {
@@ -583,17 +398,6 @@ impl ModelarDbDialect {
         })
     }
 
-    /// Return [`true`] if the token stream starts with OPTIMIZE, otherwise [`false`] is returned.
-    /// The method does not consume tokens.
-    fn next_token_is_optimize(&self, parser: &Parser) -> bool {
-        // OPTIMIZE.
-        if let Token::Word(word) = parser.peek_nth_token(0).token {
-            word.keyword == Keyword::OPTIMIZE
-        } else {
-            false
-        }
-    }
-
     /// Parse OPTIMIZE \[CLUSTER\] \[table_name\[, table_name\]+\] \[TARGET num_bytes\[unit\]\] to a
     /// [`Statement::CreateSecret`] with the table names in the `name` field, the cluster flag in
     /// the `if_not_exists` field, and the optional target file size in bytes in the
@@ -607,14 +411,7 @@ impl ModelarDbDialect {
         parser.expect_keyword(Keyword::OPTIMIZE)?;
 
         // If the next token is CLUSTER, consume it and set the flag to optimize the entire cluster.
-        let optimize_cluster = if let Token::Word(word) = parser.peek_nth_token(0).token
-            && word.keyword == Keyword::CLUSTER
-        {
-            parser.expect_keyword(Keyword::CLUSTER)?;
-            true
-        } else {
-            false
-        };
+        let optimize_cluster = parser.parse_keyword(Keyword::CLUSTER);
 
         // If the next token is a word that is not TARGET, attempt to parse table names.
         let table_names = if let Token::Word(word) = parser.peek_nth_token(0).token
@@ -627,10 +424,7 @@ impl ModelarDbDialect {
 
         // If the next token is TARGET, attempt to parse the target file size in bytes, optionally
         // followed by a unit that the target file size is multiplied by.
-        let maybe_target_size_in_bytes = if let Token::Word(word) = parser.peek_nth_token(0).token
-            && word.keyword == Keyword::TARGET
-        {
-            parser.expect_keyword(Keyword::TARGET)?;
+        let maybe_target_size_in_bytes = if parser.parse_keyword(Keyword::TARGET) {
             let target_size_in_bytes =
                 self.parse_unsigned_literal_u64_with_optional_byte_unit(parser)?;
 
@@ -705,17 +499,6 @@ impl ModelarDbDialect {
         }
     }
 
-    /// Return [`true`] if the token stream starts with TRUNCATE, otherwise [`false`] is returned.
-    /// The method does not consume tokens.
-    fn next_token_is_truncate(&self, parser: &Parser) -> bool {
-        // TRUNCATE.
-        if let Token::Word(word) = parser.peek_nth_token(0).token {
-            word.keyword == Keyword::TRUNCATE
-        } else {
-            false
-        }
-    }
-
     /// Parse TRUNCATE \[CLUSTER\] table_name\[, table_name\]+ to a [`Statement::Truncate`] with the
     /// table names in the `table_names` field and the cluster flag in the `on_cluster` field.
     /// A [`ParserError`] is returned if TRUNCATE is not the first word or the table names cannot be
@@ -725,17 +508,11 @@ impl ModelarDbDialect {
         parser.expect_keyword(Keyword::TRUNCATE)?;
 
         // If the next token is CLUSTER, consume it and set the flag to truncate the entire cluster.
-        let truncate_cluster = if let Token::Word(word) = parser.peek_nth_token(0).token
-            && word.keyword == Keyword::CLUSTER
-        {
-            parser.expect_keyword(Keyword::CLUSTER)?;
-
-            // A boolean is not used since we reuse the `on_cluster` field in Statement::Truncate.
-            // Some() with any value signifies that the flag is set.
-            Some(Ident::new("cluster"))
-        } else {
-            None
-        };
+        // A boolean is not used since we reuse the `on_cluster` field in Statement::Truncate.
+        // Some() with any value signifies that the flag is set.
+        let truncate_cluster = parser
+            .parse_keyword(Keyword::CLUSTER)
+            .then(|| Ident::new("cluster"));
 
         // Parse the table names. At least one table name is required.
         let table_names = self.parse_table_names(parser)?;
@@ -809,30 +586,48 @@ impl Dialect for ModelarDbDialect {
         self.dialect.is_identifier_part(c)
     }
 
-    /// Check if the next tokens are CREATE TIME SERIES TABLE, if so, attempt to parse the token stream
-    /// as a CREATE TIME SERIES TABLE DDL statement. If not, check if the next token is INCLUDE, if so,
-    /// attempt to parse the token stream as an INCLUDE 'address'\[, 'address'\]+ DQL statement.
-    /// If not, check if the next token is VACUUM, if so, attempt to parse the token stream as a
-    /// VACUUM \[CLUSTER\] \[table_name\[, table_name\]+\] \[RETAIN num_seconds\] statement. If not,
-    /// check if the next token is OPTIMIZE, if so, attempt to parse the token stream as an
-    /// OPTIMIZE \[CLUSTER\] \[table_name\[, table_name\]+\] \[TARGET num_bytes\[unit\]\] statement. If not,
-    /// check if the next token is TRUNCATE, if so, attempt to parse the token stream as a
-    /// TRUNCATE \[CLUSTER\] table_name\[, table_name\]+ statement. If all checks fail, [`None`] is
-    /// returned so [`sqlparser`] uses its parsing methods for all other statements. If parsing
-    /// succeeds, a [`Statement`] is returned, and if not, a [`ParserError`] is returned.
+    /// Parse the statements ModelarDB adds to [`GenericDialect`]. If the token stream starts with
+    /// one of the following statements, it is parsed and returned as a [`Statement`], or a
+    /// [`ParserError`] is returned if it cannot be parsed:
+    /// * INCLUDE 'address'\[, 'address'\]+ SELECT
+    /// * VACUUM \[CLUSTER\] \[table_name\[, table_name\]+\] \[RETAIN num_seconds\]
+    /// * OPTIMIZE \[CLUSTER\] \[table_name\[, table_name\]+\] \[TARGET num_bytes\[unit\]\]
+    /// * TRUNCATE \[CLUSTER\] table_name\[, table_name\]+
+    ///
+    /// Otherwise, [`None`] is returned without consuming any tokens, so [`sqlparser`] parses the
+    /// statement.
     fn parse_statement(&self, parser: &mut Parser) -> Option<StdResult<Statement, ParserError>> {
-        if self.next_tokens_are_create_time_series_table(parser) {
-            Some(self.parse_create_time_series_table(parser))
-        } else if self.next_token_is_include(parser) {
+        if parser.peek_keyword(Keyword::INCLUDE) {
             Some(self.parse_include_query(parser))
-        } else if self.next_token_is_vacuum(parser) {
+        } else if parser.peek_keyword(Keyword::VACUUM) {
             Some(self.parse_vacuum(parser))
-        } else if self.next_token_is_optimize(parser) {
+        } else if parser.peek_keyword(Keyword::OPTIMIZE) {
             Some(self.parse_optimize(parser))
-        } else if self.next_token_is_truncate(parser) {
+        } else if parser.peek_keyword(Keyword::TRUNCATE) {
             Some(self.parse_truncate(parser))
         } else {
             None
+        }
+    }
+
+    /// Parse the column options ModelarDB adds to CREATE TABLE. If the token stream starts with one
+    /// of the following column options, it is parsed and returned as a [`ColumnOption`], or a
+    /// [`ParserError`] is returned if it cannot be parsed:
+    /// * ERROR BOUND value\[%\]
+    /// * AS (expression)
+    ///
+    /// Otherwise, [`None`] is returned without consuming any tokens, so [`sqlparser`] parses the
+    /// column option.
+    fn parse_column_option(
+        &self,
+        parser: &mut Parser,
+    ) -> StdResult<Option<StdResult<Option<ColumnOption>, ParserError>>, ParserError> {
+        if self.next_tokens_are_error_bound(parser) {
+            Ok(Some(self.parse_error_bound(parser).map(Some)))
+        } else if self.next_tokens_are_generated_as(parser) {
+            Ok(Some(self.parse_generated_as(parser).map(Some)))
+        } else {
+            Ok(None)
         }
     }
 }
@@ -917,20 +712,15 @@ impl ContextProvider for ParserContextProvider {
     }
 }
 
-/// Perform semantic checks to ensure that the CREATE TABLE and CREATE TIME SERIES TABLE statement in
-/// `create_table` was correct. A [`ModelarDbStorageError`] is returned if a semantic check fails.
-/// If all semantic checks are successful a [`ModelarDbStatement`] is returned.
+/// Perform semantic checks to ensure that the CREATE TABLE statement in `create_table` was correct.
+/// A [`ModelarDbStorageError`] is returned if a semantic check fails. If all semantic checks are
+/// successful, a [`ModelarDbStatement`] is returned.
 fn semantic_checks_for_create_table(create_table: CreateTable) -> Result<ModelarDbStatement> {
-    // Ensure it is a create table and only supported features are enabled.
+    // Ensure only supported features are enabled.
     check_unsupported_features_are_disabled(&create_table)?;
 
-    // let is used so a compile error is raised if CreateTable is changed.
-    let CreateTable {
-        name,
-        columns,
-        iceberg,
-        ..
-    } = create_table;
+    // Only the name and columns are used since no other features are enabled.
+    let CreateTable { name, columns, .. } = create_table;
 
     // Extract the table name from the Statement::CreateTable.
     if name.0.len() > 1 {
@@ -964,78 +754,14 @@ fn semantic_checks_for_create_table(create_table: CreateTable) -> Result<Modelar
     // Check if the table name is a valid object_store path and database table name.
     object_store::path::Path::parse(&normalized_name)?;
 
-    // Create a ModelarDbStatement with the information for creating the table of the specified
-    // type. As sqlparser's CreateTable does not support time series tables, Iceberg is set to true
-    // if the SQL command was CREATE TIME SERIES TABLE and false if it was CREATE TABLE.
-    if iceberg {
-        // Create a time series table for time series that only supports TIMESTAMP, FIELD, and TAG.
-        let time_series_table_metadata =
-            semantic_checks_for_create_time_series_table(normalized_name, columns)?;
+    // Create the metadata of the table from the column definitions.
+    let table_metadata = column_defs_to_table_metadata(normalized_name, columns)?;
 
-        Ok(ModelarDbStatement::CreateTimeSeriesTable(Arc::new(
-            time_series_table_metadata,
-        )))
-    } else {
-        // Create a table that supports all columns types supported by Apache DataFusion.
-        let context_provider = ParserContextProvider::new();
-        let sql_to_rel = SqlToRel::new(&context_provider);
-        let schema = sql_to_rel
-            .build_schema(columns)
-            .map_err(|error| ParserError::ParserError(error.to_string()))?;
-
-        // SqlToRel.build() is hard coded to create Timestamp(TimeUnit::Nanosecond, TimeZone)
-        // but Delta Lake currently only supports Timestamp(TimeUnit::Microsecond, TimeZone).
-        let supported_fields = schema
-            .flattened_fields()
-            .iter()
-            .map(|field| match field.data_type() {
-                DataType::Timestamp(_time_unit, timezone) => {
-                    let data_type = DataType::Timestamp(TimeUnit::Microsecond, timezone.clone());
-                    Field::new(field.name(), data_type, field.is_nullable())
-                }
-                _data_type => (*field).clone(),
-            })
-            .collect::<Vec<Field>>();
-
-        Ok(ModelarDbStatement::CreateNormalTable {
-            name: normalized_name,
-            schema: Schema::new(supported_fields),
-        })
-    }
+    Ok(ModelarDbStatement::CreateTable(Arc::new(table_metadata)))
 }
 
-/// Perform additional semantic checks to ensure that the CREATE TIME SERIES TABLE statement from which
-/// `name` and `column_defs` was extracted was correct. A [`ParserError`] is returned if any of the
-/// additional semantic checks fails.
-fn semantic_checks_for_create_time_series_table(
-    name: String,
-    column_defs: Vec<ColumnDef>,
-) -> StdResult<TimeSeriesTableMetadata, ParserError> {
-    // Extract the error bounds for all columns. It is here to keep the parser types in the parser.
-    let error_bounds = extract_error_bounds_for_all_columns(&column_defs)?;
-
-    // Extract the expressions for all columns. It is here to keep the parser types in the parser.
-    let generated_columns = extract_generation_exprs_for_all_columns(&column_defs)
-        .map_err(|error| ParserError::ParserError(error.to_string()))?;
-
-    // Convert column definitions to a schema.
-    let query_schema = column_defs_to_time_series_table_query_schema(column_defs)
-        .map_err(|error| ParserError::ParserError(error.to_string()))?;
-
-    // Return the metadata required to create a time series table.
-    let time_series_table_metadata = TimeSeriesTableMetadata::try_new(
-        name,
-        Arc::new(query_schema),
-        error_bounds,
-        generated_columns,
-    )
-    .map_err(|error| ParserError::ParserError(error.to_string()))?;
-
-    Ok(time_series_table_metadata)
-}
-
-/// Return [`ParserError`] if [`Statement`] is not a [`CreateTable`] or if an unsupported
-/// feature is set.
+/// Return [`ParserError`] naming the first unsupported feature that is set in `create_table` if
+/// an unsupported feature is set, otherwise return [`Ok`].
 fn check_unsupported_features_are_disabled(
     create_table: &CreateTable,
 ) -> StdResult<(), ParserError> {
@@ -1049,7 +775,7 @@ fn check_unsupported_features_are_disabled(
         if_not_exists,
         transient,
         volatile,
-        iceberg: _iceberg, // true if CREATE TIME SERIES TABLE and false if CREATE TABLE.
+        iceberg,
         name: _name,
         columns: _columns,
         constraints,
@@ -1110,6 +836,7 @@ fn check_unsupported_features_are_disabled(
     check_unsupported_feature_is_disabled(*if_not_exists, "IF NOT EXISTS")?;
     check_unsupported_feature_is_disabled(*transient, "TRANSIENT")?;
     check_unsupported_feature_is_disabled(*volatile, "VOLATILE")?;
+    check_unsupported_feature_is_disabled(*iceberg, "ICEBERG")?;
     check_unsupported_feature_is_disabled(*snapshot, "SNAPSHOT")?;
     check_unsupported_feature_is_disabled(
         with_storage_lifecycle_policy.is_some(),
@@ -1205,183 +932,166 @@ fn check_unsupported_feature_is_disabled(
     }
 }
 
-/// Return [`Schema`] if the types of the `column_defs` are supported by time series tables,
-/// otherwise a [`DataFusionError`] is returned.
-fn column_defs_to_time_series_table_query_schema(
+/// Return the [`TableMetadata`] for the table with `name` and the columns in `column_defs`. A
+/// [`ParserError`] is returned if a column type is not supported, a column option is invalid, or
+/// the columns cannot form a table.
+fn column_defs_to_table_metadata(
+    name: String,
     column_defs: Vec<ColumnDef>,
-) -> StdResult<Schema, DataFusionError> {
-    let mut fields = Vec::with_capacity(column_defs.len());
+) -> StdResult<TableMetadata, ParserError> {
+    let query_schema = Arc::new(column_defs_to_query_schema(column_defs.clone())?);
+    let column_metadata = column_defs_to_column_metadata(&column_defs, &query_schema)?;
 
-    // Manually convert TIMESTAMP, FIELD, and TAG columns to Apache DataFusion types.
-    for column_def in column_defs {
-        let normalized_name = normalize_name(&column_def.name.value);
-
-        let field = match column_def.data_type {
-            SQLDataType::Timestamp(None, TimezoneInfo::None) => {
-                Field::new(normalized_name, ArrowTimestamp::DATA_TYPE, false)
-            }
-            SQLDataType::Real => {
-                let mut metadata: HashMap<String, String> = HashMap::with_capacity(2);
-                for column_option_def in column_def.options {
-                    match column_option_def.option {
-                        ColumnOption::DialectSpecific(dialect_specific_tokens) => {
-                            let (error_bound, is_relative) =
-                                tokens_to_error_bound(&dialect_specific_tokens)?;
-                            let suffix = if is_relative { "%" } else { "" };
-                            metadata
-                                .insert("Error Bound".to_owned(), error_bound.to_string() + suffix);
-                        }
-                        ColumnOption::Generated {
-                            generated_as: _,
-                            sequence_options: _,
-                            generation_expr,
-                            generation_expr_mode: _,
-                            generated_keyword: _,
-                        } => {
-                            metadata.insert(
-                                "Generated As".to_owned(),
-                                generation_expr.unwrap().to_string(),
-                            );
-                        }
-                        option => {
-                            return Err(DataFusionError::SQL(
-                                Box::new(ParserError::ParserError(format!(
-                                    "{option} is not supported in time series tables."
-                                ))),
-                                None,
-                            ));
-                        }
-                    }
-                }
-
-                Field::new(normalized_name, ArrowValue::DATA_TYPE, false).with_metadata(metadata)
-            }
-            SQLDataType::Text => Field::new(normalized_name, DataType::Utf8View, false),
-            data_type => {
-                return Err(DataFusionError::SQL(
-                    Box::new(ParserError::ParserError(format!(
-                        "{data_type} is not supported in time series tables."
-                    ))),
-                    None,
-                ));
-            }
-        };
-
-        fields.push(field);
-    }
-
-    Ok(Schema::new(fields))
+    TableMetadata::try_new(name, query_schema, column_metadata)
+        .map_err(|error| ParserError::ParserError(error.to_string()))
 }
 
-/// Extract the error bounds from the columns in `column_defs`. The error bound for the timestamp
-/// and tag columns will be lossless so the error bound of each column can be accessed using its index.
-fn extract_error_bounds_for_all_columns(
-    column_defs: &[ColumnDef],
-) -> StdResult<Vec<ErrorBound>, ParserError> {
-    let mut error_bounds = Vec::with_capacity(column_defs.len());
-
-    for column_def in column_defs {
-        let mut error_bound = ErrorBound::Lossless;
-
-        for column_def_option in &column_def.options {
-            if let ColumnOption::DialectSpecific(dialect_specific_tokens) =
-                &column_def_option.option
-            {
-                let (error_bound_value, is_relative) =
-                    tokens_to_error_bound(dialect_specific_tokens)?;
-
-                error_bound = if !is_relative {
-                    ErrorBound::try_new_absolute(error_bound_value)
-                } else {
-                    ErrorBound::try_new_relative(error_bound_value)
-                }
-                .map_err(|error| ParserError::ParserError(error.to_string()))?;
-            }
-        }
-
-        error_bounds.push(error_bound);
-    }
-
-    Ok(error_bounds)
-}
-
-/// Return the value of an error bound and a [`bool`] indicating if it is relative if it is the only
-/// token in `dialect_specific_tokens`, otherwise [`ParserError`] is returned. Assumes the tokens
-/// have been extracted from a [`ColumnOption::DialectSpecific`].
-fn tokens_to_error_bound(dialect_specific_tokens: &[Token]) -> StdResult<(f32, bool), ParserError> {
-    if dialect_specific_tokens.len() != 1 {
-        return Err(ParserError::ParserError(
-            "Error bounds are currently the only supported dialect specific options.".to_owned(),
-        ));
-    }
-
-    if let Token::Number(error_bound_string, is_relative) = &dialect_specific_tokens[0] {
-        let error_bound_value = error_bound_string
-            .parse::<f32>()
-            .map_err(|_error| ParserError::ParserError("Error bound is not a float".to_owned()))?;
-        Ok((error_bound_value, *is_relative))
-    } else {
-        Err(ParserError::ParserError(
-            "Dialect specific tokens must be an error bound.".to_owned(),
-        ))
-    }
-}
-
-/// Extract the [`GeneratedColumn`] from the field columns in `column_defs`. The [`GeneratedColumn`]
-/// for the timestamp columns, stored field columns, tag columns will be [`None`] so the
-/// [`GeneratedColumn`] of each generated field column can be accessed using its column index.
-fn extract_generation_exprs_for_all_columns(
-    column_defs: &[ColumnDef],
-) -> StdResult<Vec<Option<GeneratedColumn>>, DataFusionError> {
+/// Return the query schema of the columns in `column_defs`. A [`ParserError`] is returned if a
+/// column type is not supported by Apache DataFusion.
+fn column_defs_to_query_schema(column_defs: Vec<ColumnDef>) -> StdResult<Schema, ParserError> {
     let context_provider = ParserContextProvider::new();
     let sql_to_rel = SqlToRel::new(&context_provider);
-    let schema = sql_to_rel.build_schema(column_defs.to_vec())?;
-    let df_schema = schema.clone().to_dfschema()?;
+    let schema = sql_to_rel
+        .build_schema(column_defs)
+        .map_err(|error| ParserError::ParserError(error.to_string()))?;
+
+    // SqlToRel.build() is hard coded to create Timestamp(TimeUnit::Nanosecond, TimeZone)
+    // but Delta Lake currently only supports Timestamp(TimeUnit::Microsecond, TimeZone).
+    let supported_fields = schema
+        .fields()
+        .iter()
+        .map(|field| match field.data_type() {
+            DataType::Timestamp(_time_unit, timezone) => {
+                let data_type = DataType::Timestamp(TimeUnit::Microsecond, timezone.clone());
+                Field::new(field.name(), data_type, field.is_nullable())
+            }
+            _data_type => field.as_ref().clone(),
+        })
+        .collect::<Vec<Field>>();
+
+    Ok(Schema::new(supported_fields))
+}
+
+/// Return the [`ColumnMetadata`] of each column in `column_defs` with the fields in `query_schema`.
+/// Columns with an ERROR BOUND are stored with the error bound, columns with a generation
+/// expression are generated, and all other columns are stored losslessly. A [`ParserError`] is
+/// returned if a column has more than one ERROR BOUND or generation expression, if a column option
+/// other than ERROR BOUND, a generation expression, NULL, or NOT NULL is used, or if an error bound
+/// or a generation expression is invalid.
+fn column_defs_to_column_metadata(
+    column_defs: &[ColumnDef],
+    query_schema: &Arc<Schema>,
+) -> StdResult<Vec<ColumnMetadata>, ParserError> {
+    let to_parser_error = |error: DataFusionError| ParserError::ParserError(error.to_string());
+
+    let context_provider = ParserContextProvider::new();
+    let sql_to_rel = SqlToRel::new(&context_provider);
+    let df_query_schema = query_schema
+        .clone()
+        .to_dfschema()
+        .map_err(to_parser_error)?;
     let mut planner_context = PlannerContext::new();
     let execution_props = ExecutionProps::new();
 
-    let mut generated_columns = Vec::with_capacity(column_defs.len());
+    let mut column_metadata = Vec::with_capacity(column_defs.len());
 
-    for column_def in column_defs {
-        let mut generated_column = None;
+    for (column_def, field) in column_defs.iter().zip(query_schema.fields()) {
+        let mut maybe_column_metadata = None;
 
-        for column_def_option in &column_def.options {
-            if let ColumnOption::Generated {
-                generated_as: _,
-                sequence_options: _,
-                generation_expr,
-                generation_expr_mode: _,
-                generated_keyword: _,
-            } = &column_def_option.option
-            {
-                let sql_expr = generation_expr.as_ref().unwrap();
+        for column_option_def in &column_def.options {
+            let metadata = match &column_option_def.option {
+                ColumnOption::DialectSpecific(dialect_specific_tokens) => {
+                    ColumnMetadata::Stored(tokens_to_error_bound(dialect_specific_tokens)?)
+                }
+                ColumnOption::Generated {
+                    generated_as: GeneratedAs::Always,
+                    generation_expr: Some(sql_expr),
+                    generation_expr_mode: None | Some(GeneratedExpressionMode::Virtual),
+                    ..
+                } => {
+                    // Ensure that the parsed sqlparser expression can be converted to a logical
+                    // Apache DataFusion expression within the context of schema to check it for
+                    // errors.
+                    let expr = sql_to_rel
+                        .sql_to_expr(sql_expr.clone(), &df_query_schema, &mut planner_context)
+                        .map_err(to_parser_error)?;
 
-                // Ensure that the parsed sqlparser expression can be converted to a logical Apache
-                // Arrow DataFusion expression within the context of schema to check it for errors.
-                let expr =
-                    sql_to_rel.sql_to_expr(sql_expr.clone(), &df_schema, &mut planner_context)?;
+                    // Ensure the logical Apache DataFusion expression can be converted to a
+                    // physical Apache DataFusion expression within the context of schema. This is
+                    // to improve error messages if the user-defined expression has semantic errors.
+                    planner::create_physical_expr(
+                        &expr,
+                        &df_query_schema,
+                        &execution_props,
+                        &PhysicalPlanningContext::default(),
+                    )
+                    .map_err(to_parser_error)?;
 
-                // Ensure the logical Apache DataFusion expression can be converted to a physical
-                // Apache DataFusion expression within the context of schema. This is to improve
-                // error messages if the user-defined expression has semantic errors.
-                let _physical_expr = planner::create_physical_expr(
-                    &expr,
-                    &df_schema,
-                    &execution_props,
-                    &PhysicalPlanningContext::default(),
-                )?;
+                    let generated_column = GeneratedColumn::try_from_expr(expr, &df_query_schema)
+                        .expect("Columns in expr should be validated by sql_to_expr().");
 
-                generated_column = Some(
-                    GeneratedColumn::try_from_expr(expr, &df_schema)
-                        .expect("Columns in expr should be validated by sql_to_expr()."),
-                );
+                    ColumnMetadata::Generated(generated_column)
+                }
+                ColumnOption::Generated { .. } => {
+                    return Err(ParserError::ParserError(
+                        "Only GENERATED ALWAYS AS (expression) and AS (expression) are supported."
+                            .to_owned(),
+                    ));
+                }
+                // NULL and NOT NULL are used by build_schema() to set the nullability of the column.
+                ColumnOption::Null | ColumnOption::NotNull => continue,
+                option => {
+                    return Err(ParserError::ParserError(format!(
+                        "{option} is not supported."
+                    )));
+                }
+            };
+
+            if maybe_column_metadata.replace(metadata).is_some() {
+                return Err(ParserError::ParserError(format!(
+                    "The column '{}' can only have one ERROR BOUND or generation expression.",
+                    field.name()
+                )));
             }
         }
 
-        generated_columns.push(generated_column);
+        column_metadata
+            .push(maybe_column_metadata.unwrap_or(ColumnMetadata::Stored(ErrorBound::Lossless)));
     }
 
-    Ok(generated_columns)
+    Ok(column_metadata)
+}
+
+/// Return the [`ErrorBound`] in `dialect_specific_tokens` if they are the tokens of an ERROR BOUND
+/// value\[%\] column option, otherwise [`ParserError`] is returned. Assumes the tokens have been
+/// extracted from a [`ColumnOption::DialectSpecific`] created by [`ModelarDbDialect`].
+fn tokens_to_error_bound(dialect_specific_tokens: &[Token]) -> StdResult<ErrorBound, ParserError> {
+    let (error_bound_string, is_relative) = match dialect_specific_tokens {
+        [_error, _bound, Token::Number(error_bound_string, _)] => (error_bound_string, false),
+        [
+            _error,
+            _bound,
+            Token::Number(error_bound_string, _),
+            Token::Mod,
+        ] => (error_bound_string, true),
+        _ => {
+            return Err(ParserError::ParserError(
+                "Error bounds are currently the only supported dialect specific options."
+                    .to_owned(),
+            ));
+        }
+    };
+
+    let error_bound_value = error_bound_string
+        .parse::<f32>()
+        .map_err(|_error| ParserError::ParserError("Error bound is not a float.".to_owned()))?;
+
+    if is_relative {
+        ErrorBound::try_new_relative(error_bound_value)
+    } else {
+        ErrorBound::try_new_absolute(error_bound_value)
+    }
+    .map_err(|error| ParserError::ParserError(error.to_string()))
 }
 
 /// Extract the addresses specified in an INCLUDE clause if at least one is specified in `query`,
@@ -1475,6 +1185,9 @@ fn semantic_checks_for_truncate(
 mod tests {
     use super::*;
 
+    use arrow::datatypes::ArrowPrimitiveType;
+    use modelardb_test::table;
+    use modelardb_types::types::{ArrowTimestamp, ArrowValue};
     use sqlparser::dialect::ClickHouseDialect;
 
     // Tests for tokenize_and_parse_sql_statement().
@@ -1489,350 +1202,354 @@ mod tests {
     }
 
     #[test]
-    fn test_tokenize_parse_semantic_check_create_time_series_table() {
-        let sql = "CREATE TIME SERIES TABLE table_name(timestamp TIMESTAMP,
-                   field_one FIELD, field_two FIELD(10.5), field_three FIELD(1%),
-                   field_four FIELD AS (CAST(SIN(CAST(field_one AS DOUBLE) * PI() / 180.0) AS REAL)),
-                   tag TAG)";
+    fn test_tokenize_and_parse_create_table() {
+        let table_metadata = parse_create_table_and_extract_table_metadata(table::TABLE_SQL);
 
-        let modelardb_statement = tokenize_and_parse_sql_statement(sql).unwrap();
-        if let ModelarDbStatement::CreateTimeSeriesTable(time_series_table_metadata) =
-            &modelardb_statement
-        {
-            assert_eq!(time_series_table_metadata.name, "table_name");
-            let expected_schema = Arc::new(Schema::new(vec![
-                Field::new(
-                    "timestamp",
-                    DataType::Timestamp(TimeUnit::Microsecond, None),
-                    false,
-                ),
-                Field::new("field_one", DataType::Float32, false),
-                Field::new("field_two", DataType::Float32, false).with_metadata({
-                    let mut metadata = HashMap::new();
-                    metadata.insert("Error Bound".to_owned(), "10.5".to_owned());
-                    metadata
-                }),
-                Field::new("field_three", DataType::Float32, false).with_metadata({
-                    let mut metadata = HashMap::new();
-                    metadata.insert("Error Bound".to_owned(), "1%".to_owned());
-                    metadata
-                }),
-                Field::new("field_four", DataType::Float32, false).with_metadata({
-                    let mut metadata = HashMap::new();
-                    metadata.insert(
-                        "Generated As".to_owned(),
-                        "CAST(SIN(CAST(field_one AS DOUBLE) * PI() / 180.0) AS REAL)".to_owned(),
-                    );
-                    metadata
-                }),
-                Field::new("tag", DataType::Utf8View, false),
-            ]));
-            assert_eq!(time_series_table_metadata.query_schema, expected_schema);
+        assert_eq!(*table_metadata, table::table_metadata());
+    }
 
-            assert_eq!(
-                time_series_table_metadata.error_bounds[2],
-                ErrorBound::try_new_absolute(10.5).unwrap()
-            );
-            assert_eq!(
-                time_series_table_metadata.error_bounds[3],
-                ErrorBound::try_new_relative(1.0).unwrap()
-            );
-            assert!(time_series_table_metadata.generated_columns[4].is_some())
-        } else {
-            panic!(
-                "CREATE TABLE DDL did not parse to a ModelarDbStatement::CreateTimeSeriesTable."
-            );
+    #[test]
+    fn test_tokenize_and_parse_create_table_with_lowercase_error_bound() {
+        let table_metadata = parse_create_table_and_extract_table_metadata(
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value REAL error bound 1)",
+        );
+
+        assert_eq!(
+            table_metadata.column_metadata[1],
+            ColumnMetadata::Stored(ErrorBound::try_new_absolute(1.0).unwrap())
+        );
+    }
+
+    #[test]
+    fn test_tokenize_and_parse_create_table_with_error_bounds_and_nullability() {
+        let table_metadata = parse_create_table_and_extract_table_metadata(
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value REAL NOT NULL ERROR BOUND 1, other REAL ERROR BOUND 1% NULL)",
+        );
+
+        assert!(!table_metadata.query_schema.field(1).is_nullable());
+        assert!(table_metadata.query_schema.field(2).is_nullable());
+        assert_eq!(
+            table_metadata.column_metadata[1],
+            ColumnMetadata::Stored(ErrorBound::try_new_absolute(1.0).unwrap())
+        );
+        assert_eq!(
+            table_metadata.column_metadata[2],
+            ColumnMetadata::Stored(ErrorBound::try_new_relative(1.0).unwrap())
+        );
+    }
+
+    #[test]
+    fn test_tokenize_and_parse_create_table_with_generated_always_as() {
+        let generated_always_as_table_metadata = parse_create_table_and_extract_table_metadata(
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value REAL, generated REAL GENERATED ALWAYS AS (value + 1))",
+        );
+        let as_table_metadata = parse_create_table_and_extract_table_metadata(
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value REAL, generated REAL AS (value + 1))",
+        );
+
+        assert_eq!(generated_always_as_table_metadata, as_table_metadata);
+    }
+
+    #[test]
+    fn test_tokenize_and_parse_create_table_with_generated_column_using_function() {
+        let table_metadata = parse_create_table_and_extract_table_metadata(
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value REAL, generated REAL AS (COS(value * PI() / 180)))",
+        );
+
+        assert!(matches!(
+            table_metadata.column_metadata[2],
+            ColumnMetadata::Generated(_)
+        ));
+    }
+
+    fn parse_create_table_and_extract_table_metadata(sql_statement: &str) -> Arc<TableMetadata> {
+        let modelardb_statement = tokenize_and_parse_sql_statement(sql_statement).unwrap();
+
+        match modelardb_statement {
+            ModelarDbStatement::CreateTable(table_metadata) => table_metadata,
+            _ => panic!("Expected ModelarDbStatement::CreateTable."),
         }
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_without_create() {
+    fn test_tokenize_and_parse_create_table_with_generated_column_using_missing_column() {
         let result = tokenize_and_parse_sql_statement(
-            "TIME SERIES TABLE table_name(timestamp TIMESTAMP, field FIELD, tag TAG)",
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value REAL, generated REAL AS (COS(missing * PI() / 180)))",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: an SQL statement, found: TIME at Line: 1, Column: 1"
+            "Parser Error: sql parser error: Schema error: No field named missing.\nValid fields are timestamp, value, generated."
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_without_create_time_space() {
+    fn test_tokenize_and_parse_create_table_with_generated_column_using_generated_column() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATETIME SERIES TABLE table_name(timestamp TIMESTAMP, field FIELD, tag TAG)",
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value REAL, generated REAL AS (value), other REAL AS (generated))",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: an SQL statement, found: CREATETIME at Line: 1, Column: 1"
+            "Parser Error: sql parser error: Invalid Argument Error: A generated column cannot depend on generated columns."
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_without_time() {
+    fn test_tokenize_and_parse_create_table_with_only_generated_columns() {
+        let result =
+            tokenize_and_parse_sql_statement("CREATE TABLE table_name(generated REAL AS (37))");
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Parser Error: sql parser error: Invalid Argument Error: There needs to be at least one stored column."
+        );
+    }
+
+    #[test]
+    fn test_tokenize_and_parse_create_table_with_generated_column_stored() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATE SERIES TABLE table_name(timestamp TIMESTAMP, field FIELD, tag TAG)",
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value REAL, generated REAL GENERATED ALWAYS AS (value + 1) STORED)",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: an object type after CREATE, found: SERIES at Line: 1, Column: 8"
+            "Parser Error: sql parser error: Only GENERATED ALWAYS AS (expression) and AS (expression) are supported."
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_without_time_series_space() {
+    fn test_tokenize_and_parse_create_table_with_generated_column_without_parentheses() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATE TIMESERIES TABLE table_name(timestamp TIMESTAMP, field FIELD, tag TAG)",
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value REAL AS 37)",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: an object type after CREATE, found: TIMESERIES at Line: 1, Column: 8"
+            "Parser Error: sql parser error: Expected: ',' or ')' after column definition, found: 37 at Line: 1, Column: 60"
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_without_series() {
+    fn test_tokenize_and_parse_create_table_with_generated_column_without_end_parentheses() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATE TIME TABLE table_name(timestamp TIMESTAMP, field FIELD, tag TAG)",
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value REAL AS (37)",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: an object type after CREATE, found: TIME at Line: 1, Column: 8"
+            "Parser Error: sql parser error: Expected: ',' or ')' after column definition, found: EOF"
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_without_series_table_space() {
+    fn test_tokenize_and_parse_create_table_with_error_bound_on_double() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATE TIME SERIESTABLE table_name(timestamp TIMESTAMP, field FIELD, tag TAG)",
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value DOUBLE ERROR BOUND 1)",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: an object type after CREATE, found: TIME at Line: 1, Column: 8"
+            "Parser Error: sql parser error: Invalid Argument Error: The column 'value' cannot have an error bound since its type 'Float64' is not Float32."
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_without_time_and_series() {
-        // Tracks if sqlparser at some point can parse fields/tags in a TABLE.
+    fn test_tokenize_and_parse_create_table_with_zero_error_bound() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATE TABLE table_name(timestamp TIMESTAMP, field FIELD,
-             field_one FIELD(10.5), field_two FIELD(1%), tag TAG)",
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value REAL ERROR BOUND 0)",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: type modifiers, found: % at Line: 2, Column: 54"
+            "Parser Error: sql parser error: Invalid Argument Error: An absolute error bound must be a positive finite value."
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_without_table_name() {
+    fn test_tokenize_and_parse_create_table_with_relative_error_bound_above_one_hundred() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATE TIME SERIES TABLE(timestamp TIMESTAMP, field FIELD, tag TAG)",
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value REAL ERROR BOUND 101%)",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: word, found: ( at Line: 1, Column: 25"
+            "Parser Error: sql parser error: Invalid Argument Error: A relative error bound must be a positive value that is at most 100.0%."
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_without_table_name_space() {
+    fn test_tokenize_and_parse_create_table_with_negative_error_bound() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATE TIME SERIES TABLEtable_name(timestamp TIMESTAMP, field FIELD, tag TAG)",
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value REAL ERROR BOUND -1)",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: an object type after CREATE, found: TIME at Line: 1, Column: 8"
+            "Parser Error: sql parser error: Expected: literal float, found: - at Line: 1, Column: 69"
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_without_start_parentheses() {
+    fn test_tokenize_and_parse_create_table_with_non_numeric_error_bound() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATE TIME SERIES TABLE table_name timestamp TIMESTAMP, field FIELD, tag TAG)",
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value REAL ERROR BOUND one)",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: (, found: timestamp at Line: 1, Column: 37"
+            "Parser Error: sql parser error: Expected: literal float, found: one at Line: 1, Column: 69"
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_with_option() {
+    fn test_tokenize_and_parse_create_table_with_error_bound_without_value() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATE TIME SERIES TABLE table_name(timestamp TIMESTAMP PRIMARY KEY, field FIELD, tag TAG)",
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value REAL ERROR BOUND)",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: ,, found: PRIMARY at Line: 1, Column: 57"
+            "Parser Error: sql parser error: Expected: literal float, found: ) at Line: 1, Column: 68"
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_with_sql_types() {
+    fn test_tokenize_and_parse_create_table_with_error_bound_without_bound() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATE TIME SERIES TABLE table_name(timestamp TIMESTAMP, field REAL, tag VARCHAR)",
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value REAL ERROR 1)",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected TIMESTAMP, FIELD, or TAG, found: REAL."
+            "Parser Error: sql parser error: Expected: ',' or ')' after column definition, found: ERROR at Line: 1, Column: 57"
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_without_column_name() {
+    fn test_tokenize_and_parse_create_table_with_error_bound_and_generated_column() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATE TIME SERIES TABLE table_name(TIMESTAMP, field FIELD, tag TAG)",
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value REAL ERROR BOUND 1 AS (37))",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: word, found: , at Line: 1, Column: 46"
+            "Parser Error: sql parser error: The column 'value' can only have one ERROR BOUND or generation expression."
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_with_generated_timestamps() {
+    fn test_tokenize_and_parse_create_table_with_two_error_bounds() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATE TIME SERIES TABLE table_name(timestamp TIMESTAMP AS (37), field FIELD, tag TAG)",
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value REAL ERROR BOUND 1 ERROR BOUND 2)",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: ,, found: AS at Line: 1, Column: 57"
+            "Parser Error: sql parser error: The column 'value' can only have one ERROR BOUND or generation expression."
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_with_generated_tags() {
+    fn test_tokenize_and_parse_create_table_with_unsupported_column_option() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATE TIME SERIES TABLE table_name(timestamp TIMESTAMP, field FIELD, tag TAG AS (37))",
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value REAL DEFAULT 1)",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: ,, found: AS at Line: 1, Column: 79"
+            "Parser Error: sql parser error: DEFAULT 1 is not supported."
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_with_generated_fields_without_parentheses()
-    {
+    fn test_tokenize_and_parse_create_table_with_primary_key_column_option() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATE TIME SERIES TABLE table_name(timestamp TIMESTAMP, field FIELD AS 37, tag TAG)",
+            "CREATE TABLE table_name(timestamp TIMESTAMP PRIMARY KEY, value REAL)",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: (, found: 37 at Line: 1, Column: 73"
+            "Parser Error: sql parser error: PRIMARY KEY is not supported."
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_with_generated_fields_without_start_parentheses()
-     {
+    fn test_tokenize_and_parse_create_table_with_unsupported_type() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATE TIME SERIES TABLE table_name(timestamp TIMESTAMP, field FIELD AS 37), tag TAG)",
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value FIELD)",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: (, found: 37 at Line: 1, Column: 73"
+            "Parser Error: sql parser error: This feature is not implemented: Unsupported SQL type FIELD"
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_with_generated_fields_without_end_parentheses()
-     {
+    fn test_tokenize_and_parse_create_table_if_not_exists() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATE TIME SERIES TABLE table_name(timestamp TIMESTAMP, field FIELD AS (37, tag TAG)",
+            "CREATE TABLE IF NOT EXISTS table_name(timestamp TIMESTAMP, value REAL)",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: ), found: , at Line: 1, Column: 76"
+            "Parser Error: sql parser error: IF NOT EXISTS is not supported."
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_with_generated_fields_with_absolute_error_bound()
-     {
+    fn test_tokenize_and_parse_create_or_replace_table() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATE TIME SERIES TABLE table_name(timestamp TIMESTAMP, field FIELD(1.0) AS (37), tag TAG)",
+            "CREATE OR REPLACE TABLE table_name(timestamp TIMESTAMP, value REAL)",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: ,, found: AS at Line: 1, Column: 75"
+            "Parser Error: sql parser error: OR REPLACE is not supported."
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_with_generated_fields_with_relative_error_bound()
-     {
+    fn test_tokenize_and_parse_create_table_with_table_constraint() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATE TIME SERIES TABLE table_name(timestamp TIMESTAMP, field FIELD(1.0%) AS (37), tag TAG)",
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value REAL, PRIMARY KEY (timestamp))",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: ,, found: AS at Line: 1, Column: 76"
+            "Parser Error: sql parser error: CONSTRAINTS is not supported."
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_without_column_type() {
+    fn test_tokenize_and_parse_create_table_with_multi_part_table_name() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATE TIME SERIES TABLE table_name(timestamp, field FIELD, tag TAG)",
+            "CREATE TABLE schema_name.table_name(timestamp TIMESTAMP, value REAL)",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: word, found: , at Line: 1, Column: 46"
+            "Invalid Argument Error: Multi-part table names are not supported."
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_without_comma() {
+    fn test_tokenize_and_parse_create_table_with_whitespace_in_table_name() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATE TIME SERIES TABLE table_name(timestamp TIMESTAMP field FIELD, tag TAG)",
+            "CREATE TABLE \"table name\"(timestamp TIMESTAMP, value REAL)",
         );
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: ,, found: field at Line: 1, Column: 57"
+            "Invalid Argument Error: Table name cannot contain whitespace."
         );
     }
 
     #[test]
-    fn test_tokenize_and_parse_create_time_series_table_without_end_parentheses() {
+    fn test_tokenize_and_parse_two_create_table_statements() {
         let result = tokenize_and_parse_sql_statement(
-            "CREATE TIME SERIES TABLE table_name(timestamp TIMESTAMP, field FIELD, tag TAG",
-        );
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Expected: ,, found: EOF"
-        );
-    }
-
-    #[test]
-    fn test_tokenize_and_parse_two_create_time_series_table_statements() {
-        let result = tokenize_and_parse_sql_statement(
-            "CREATE TIME SERIES TABLE table_name(timestamp TIMESTAMP, field FIELD, tag TAG);
-             CREATE TIME SERIES TABLE table_name(timestamp TIMESTAMP, field FIELD, tag TAG)",
+            "CREATE TABLE table_name(timestamp TIMESTAMP, value REAL); CREATE TABLE table_name(timestamp TIMESTAMP, value REAL)",
         );
 
         assert_eq!(
@@ -1854,22 +1571,6 @@ mod tests {
         parse_and_assert_that_keywords_are_restricted_in_table_name(
             str::to_uppercase,
             "CREATE TABLE {}(timestamp TIMESTAMP, values REAL, metadata REAL)",
-        )
-    }
-
-    #[test]
-    fn test_tokenize_and_parse_create_time_series_table_with_lowercase_keyword_as_table_name() {
-        parse_and_assert_that_keywords_are_restricted_in_table_name(
-            str::to_lowercase,
-            "CREATE TIME SERIES TABLE {}(timestamp TIMESTAMP, field FIELD, tag TAG)",
-        )
-    }
-
-    #[test]
-    fn test_tokenize_and_parse_create_time_series_table_with_uppercase_keyword_as_table_name() {
-        parse_and_assert_that_keywords_are_restricted_in_table_name(
-            str::to_uppercase,
-            "CREATE TIME SERIES TABLE {}(timestamp TIMESTAMP, field FIELD, tag TAG)",
         )
     }
 
@@ -1902,18 +1603,17 @@ mod tests {
     fn test_tokenize_and_parse_can_reconstruct_sql_from_parsed_sql_expressions() {
         let generation_exprs_sql = vec![
             "37",
-            "field_1 + 73",
-            "field_1 + field_2",
-            "COS(field_1 * PI() / 180)",
-            "SIN(field_1 * PI() / 180)",
-            "TAN(field_1 * PI() / 180)",
+            "absolute_value + 73",
+            "absolute_value + relative_value",
+            "COS(absolute_value * PI() / 180)",
+            "SIN(absolute_value * PI() / 180)",
+            "TAN(absolute_value * PI() / 180)",
         ];
 
         let df_schema = Schema::new(vec![
             Field::new("timestamp", ArrowTimestamp::DATA_TYPE, false),
-            Field::new("field_1", ArrowValue::DATA_TYPE, false),
-            Field::new("field_2", ArrowValue::DATA_TYPE, false),
-            Field::new("tag_1", DataType::Utf8View, false),
+            Field::new("absolute_value", ArrowValue::DATA_TYPE, false),
+            Field::new("relative_value", ArrowValue::DATA_TYPE, false),
         ])
         .to_dfschema()
         .unwrap();
@@ -1927,37 +1627,6 @@ mod tests {
             // Assert that the expression can be parsed to an Apache DataFusion expression.
             tokenize_and_parse_sql_expression(generation_expr, &df_schema).unwrap();
         }
-    }
-
-    #[test]
-    fn test_semantic_checks_for_create_time_series_table_check_correct_generated_expression() {
-        let modelardb_statement = tokenize_and_parse_sql_statement(
-            "CREATE TIME SERIES TABLE table_name(timestamp TIMESTAMP, field_1 FIELD, field_2 FIELD AS (COS(field_1 * PI() / 180)), tag TAG)",
-        ).unwrap();
-
-        assert!(is_statement_create_table(modelardb_statement));
-    }
-
-    #[test]
-    fn test_semantic_checks_for_create_time_series_table_check_wrong_generated_expression() {
-        let result = tokenize_and_parse_sql_statement(
-            "CREATE TIME SERIES TABLE table_name(timestamp TIMESTAMP, field_1 FIELD, field_2 FIELD AS (COS(field_3 * PI() / 180)), tag TAG)",
-        );
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "Parser Error: sql parser error: Schema error: No field named field_3. Did you mean 'field_1'?\nValid fields are timestamp, field_1, field_2, tag."
-        );
-    }
-
-    /// Return [`true`] if `modelardb_statement` is [`ModelarDbStatement::CreateNormalTable`] or
-    /// [`ModelarDbStatement::CreateTimeSeriesTable`] and [`false`] otherwise.
-    fn is_statement_create_table(modelardb_statement: ModelarDbStatement) -> bool {
-        matches!(
-            modelardb_statement,
-            ModelarDbStatement::CreateNormalTable { .. }
-                | ModelarDbStatement::CreateTimeSeriesTable(..)
-        )
     }
 
     #[test]

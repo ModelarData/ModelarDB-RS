@@ -110,7 +110,6 @@ int modelardb_embedded_modelardb_type(void* maybe_operations_ptr,
 int modelardb_embedded_create(void* maybe_operations_ptr,
                               bool is_data_folder,
                               const char* table_name_ptr,
-                              bool is_time_series_table,
                               struct ArrowSchema* schema_ptr,
                               struct ArrowArray* error_bounds_array_ptr,
                               struct ArrowSchema* error_bounds_array_schema_ptr,
@@ -133,54 +132,30 @@ int modelardb_embedded_schema(void* maybe_operations_ptr,
 int modelardb_embedded_write(void* maybe_operations_ptr,
                              bool is_data_folder,
                              const char* table_name_ptr,
-                             struct ArrowArray* uncompressed_struct_array_ptr,
-                             struct ArrowSchema* uncompressed_struct_array_schema_ptr);
+                             struct ArrowArray* struct_array_ptr,
+                             struct ArrowSchema* struct_array_schema_ptr);
 
 // Execute SQL and return the result.
 int modelardb_embedded_read(void* maybe_operations_ptr,
                             bool is_data_folder,
                             const char* sql_ptr,
-                            struct ArrowArray* decompressed_struct_array_ptr,
-                            struct ArrowSchema* decompressed_struct_array_schema_ptr);
+                            struct ArrowArray* struct_array_ptr,
+                            struct ArrowSchema* struct_array_schema_ptr);
 
-// Execute SQL and copy the result to a target table.
+// Execute SQL and copy the result to a table in a different data folder or client.
 int modelardb_embedded_copy(void* maybe_source_operations_ptr,
-                            bool is_data_folder,
+                            bool is_source_data_folder,
                             const char* sql_ptr,
                             void* maybe_target_operations_ptr,
+                            bool is_target_data_folder,
                             const char* target_table_name_ptr);
 
-// Read data from a time series table with optional filters.
-int modelardb_embedded_read_time_series_table(void* maybe_operations_ptr,
-                                              bool is_data_folder,
-                                              const char* table_name_ptr,
-                                              struct ArrowArray* columns_array_ptr,
-                                              struct ArrowSchema* columns_array_schema_ptr,
-                                              struct ArrowArray* group_by_array_ptr,
-                                              struct ArrowSchema* group_by_array_schema_ptr,
-                                              const char* start_time_ptr,
-                                              const char* end_time_ptr,
-                                              struct ArrowArray* tags_array_ptr,
-                                              struct ArrowSchema* tags_array_schema_ptr,
-                                              struct ArrowArray* decompressed_struct_array_ptr,
-                                              struct ArrowSchema* decompressed_struct_array_schema_ptr);
-
-// Copy data between time series tables with optional filters.
-int modelardb_embedded_copy_time_series_table(void* maybe_source_operations_ptr,
-                                              bool is_data_folder,
-                                              const char* source_table_name_ptr,
-                                              void* maybe_target_operations_ptr,
-                                              const char* target_table_name_ptr,
-                                              const char* start_time_ptr,
-                                              const char* end_time_ptr,
-                                              struct ArrowArray* tags_array_ptr,
-                                              struct ArrowSchema* tags_array_schema_ptr);
-
-// Move all data from a source table to a target table.
+// Move all data from a source table to a table in a different data folder or client.
 int modelardb_embedded_move(void* maybe_source_operations_ptr,
-                            bool is_data_folder,
+                            bool is_source_data_folder,
                             const char* source_table_name_ptr,
                             void* maybe_target_operations_ptr,
+                            bool is_target_data_folder,
                             const char* target_table_name_ptr);
 
 // Truncate the table with the given name.

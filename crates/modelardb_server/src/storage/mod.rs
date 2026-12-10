@@ -13,423 +13,417 @@
  * limitations under the License.
  */
 
-//! Ingests data points into temporary in-memory buffers that can be spilled to immutable Apache
-//! Parquet files if necessary, uses the compression component to compress these buffers when they
-//! are full or [`StorageEngine::flush()`] is called, stores the resulting data points compressed as
-//! metadata and models in in-memory buffers to batch them before saving them to immutable Apache
-//! Parquet files. The path to the Apache Parquet files containing relevant compressed data points
-//! for a query can be retrieved by the query engine using
-//! [`DataFolder`](modelardb_storage::data_folder::DataFolder).
+//! Buffers the data ingested into each table in memory and flushes it to the local data folder as
+//! Apache Parquet files in Delta Lake. If the write-ahead log is enabled, the data is logged before
+//! it is buffered, so data that has not been flushed when the server terminates is replayed when it
+//! is started again. The local data folder is maintained by a periodic task that compacts each
+//! table and transfers its data to the remote data folder if one is given.
 
-mod compressed_data_buffer;
-mod compressed_data_manager;
-pub(super) mod data_sinks; // pub(super) so it can be used in context.rs.
+pub(super) mod data_sink;
 mod data_storage_compactor;
 mod data_transfer;
-mod types;
-mod uncompressed_data_buffer;
-mod uncompressed_data_manager;
+mod ingestion;
+mod maintenance;
+mod memory_pool;
+mod table_state;
 
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
 
 use datafusion::arrow::record_batch::RecordBatch;
-use modelardb_types::types::TimeSeriesTableMetadata;
-use tokio::runtime::Handle;
-use tokio::sync::RwLock;
-use tracing::error;
+use modelardb_storage::data_folder::DataFolder;
+use modelardb_storage::write_ahead_log::WriteAheadLog;
+use modelardb_types::types::TableMetadata;
 
-use crate::configuration::{ConfigurationManager, WalMode};
+use crate::configuration::ConfigurationManager;
 use crate::data_folders::DataFolders;
-use crate::error::{ModelarDbServerError, Result};
-use crate::storage::compressed_data_manager::CompressedDataManager;
-use crate::storage::data_storage_compactor::DataStorageCompactor;
-use crate::storage::data_transfer::DataTransfer;
-use crate::storage::types::{Channels, MemoryPool, Message};
-use crate::storage::uncompressed_data_buffer::IngestedDataBuffer;
-use crate::storage::uncompressed_data_manager::UncompressedDataManager;
+use crate::error::{Result, table_does_not_exist_error};
+use crate::storage::ingestion::Ingestion;
+use crate::storage::maintenance::Maintenance;
+use crate::storage::table_state::TableStates;
 
-/// The folder storing spilled uncompressed data buffers in the local data folder.
-const UNCOMPRESSED_DATA_FOLDER: &str = "buffers";
-
-/// The capacity of each uncompressed data buffer as the number of elements in the buffer where each
-/// element is a [`Timestamp`](modelardb_types::types::Timestamp) and a
-/// [`Value`](modelardb_types::types::Value). Note that the resulting size of the buffer has to be a
-/// multiple of 64 bytes to avoid the actual capacity being larger than the requested due to
-/// internal alignment when allocating memory for the two array builders.
-pub static UNCOMPRESSED_DATA_BUFFER_CAPACITY: usize = 64 * 1024;
-
-/// Manages all uncompressed and compressed data, both while being stored in memory during ingestion
-/// and when persisted to disk afterward.
+/// Manages the data ingested into each table, both while it is buffered in memory and after it is
+/// flushed to the local data folder. Data in memory is not read by queries, so ingested data can
+/// only be queried once it has been flushed. [`Ingestion`] ingests and flushes the data, and
+/// [`Maintenance`] compacts and transfers the data in the local data folder. The
+/// [`StorageEngine`] coordinates them for the operations that need both, i.e., TRUNCATE, DROP,
+/// and closing it.
 pub struct StorageEngine {
-    /// Manager that contains and controls all uncompressed data.
-    uncompressed_data_manager: Arc<UncompressedDataManager>,
-    /// Manager that contains and controls all compressed data.
-    compressed_data_manager: Arc<CompressedDataManager>,
-    /// Track how much memory is left for storing uncompressed and compressed data.
-    memory_pool: Arc<MemoryPool>,
-    /// Threads used for ingestion, compression, and writing.
-    join_handles: Vec<JoinHandle<()>>,
-    /// Unbounded channels used by the threads to communicate.
-    channels: Arc<Channels>,
-    /// The mode of the write-ahead log used to determine whether data is logged before ingestion.
-    wal_mode: WalMode,
+    /// The data folder that ingested data is flushed to.
+    local_data_folder: Arc<DataFolder>,
+    /// The state of each table in the local data folder.
+    table_states: Arc<TableStates>,
+    /// Ingests data into the tables and flushes it to the local data folder.
+    ingestion: Ingestion,
+    /// Compacts the tables in the local data folder and transfers their data to the remote data
+    /// folder if one is given.
+    maintenance: Arc<Maintenance>,
 }
 
 impl StorageEngine {
-    /// Return [`StorageEngine`] that writes ingested data to `local_data_folder` and optionally
-    /// transfers compressed data to `remote_data_folder` if it is given. Returns
-    /// [`ModelarDbServerError`] if `remote_data_folder` is given but [`DataTransfer`] cannot not be
-    /// created.
-    pub(super) async fn try_new(
-        data_folders: DataFolders,
-        wal_mode: WalMode,
-        configuration_manager: &Arc<RwLock<ConfigurationManager>>,
-    ) -> Result<Self> {
-        // Create a shared memory pool.
-        let configuration_manager = configuration_manager.read().await;
-        let memory_pool = Arc::new(MemoryPool::new(
-            configuration_manager.ingested_reserved_memory_in_bytes(),
-            configuration_manager.uncompressed_reserved_memory_in_bytes(),
-            configuration_manager.compressed_reserved_memory_in_bytes(),
-        ));
+    /// Return a [`StorageEngine`] for the tables in the local data folder in `data_folders` using
+    /// the settings in `configuration_manager`. If `data_folders` has a remote data folder, data is
+    /// transferred to it. The periodic maintenance is started before the [`StorageEngine`] is
+    /// returned. If the write-ahead log could not be created or the metadata of the tables could
+    /// not be read, return [`ModelarDbServerError`](crate::error::ModelarDbServerError).
+    pub(crate) async fn try_new(
+        data_folders: &DataFolders,
+        configuration_manager: &ConfigurationManager,
+    ) -> Result<Arc<Self>> {
+        let local_data_folder = data_folders.local_data_folder.clone();
+        let table_states = Arc::new(TableStates::new());
 
-        // Create a handle to the Tokio runtime that can be used in the threads.
-        let runtime_handle = Handle::current();
-
-        // Create threads and shared channels.
-        let mut join_handles = vec![];
-        let channels = Arc::new(Channels::new());
-
-        // Create the uncompressed data manager.
-        let uncompressed_data_manager = Arc::new(
-            UncompressedDataManager::try_new(
-                data_folders.local_data_folder.clone(),
-                memory_pool.clone(),
-                channels.clone(),
-            )
-            .await?,
-        );
-
-        {
-            let runtime_handle = runtime_handle.clone();
-            let uncompressed_data_manager = uncompressed_data_manager.clone();
-
-            Self::start_threads(
-                configuration_manager.ingestion_threads(),
-                "Ingestion",
-                move || {
-                    if let Err(error) =
-                        uncompressed_data_manager.process_uncompressed_messages(runtime_handle)
-                    {
-                        error!("Failed to receive uncompressed message due to: {}", error);
-                    };
-                },
-                &mut join_handles,
-            )?;
-        }
-
-        {
-            let runtime_handle = runtime_handle.clone();
-            let uncompressed_data_manager = uncompressed_data_manager.clone();
-
-            Self::start_threads(
-                configuration_manager.compression_threads(),
-                "Compression",
-                move || {
-                    if let Err(error) =
-                        uncompressed_data_manager.process_compressor_messages(runtime_handle)
-                    {
-                        error!("Failed to receive compressor message due to: {}", error);
-                    };
-                },
-                &mut join_handles,
-            )?;
-        }
-
-        // Create the compressed data manager.
-        let data_storage_compactor = DataStorageCompactor::try_new(
-            data_folders.local_data_folder.clone(),
-            configuration_manager.optimize_target_file_size_in_bytes(),
-            configuration_manager.vacuum_retention_period_in_seconds(),
-        )
-        .await?;
-
-        let data_transfer = if let Some(remote_data_folder) = data_folders.maybe_remote_data_folder
-        {
-            let data_transfer = DataTransfer::try_new(
-                data_folders.local_data_folder.clone(),
-                remote_data_folder,
-                configuration_manager.transfer_batch_size_in_bytes(),
+        let maybe_write_ahead_log = if configuration_manager.wal_enabled() {
+            let write_ahead_log = WriteAheadLog::try_new(
+                &local_data_folder,
+                configuration_manager.segment_size_threshold_in_bytes(),
             )
             .await?;
 
-            Some(data_transfer)
+            Some(write_ahead_log)
         } else {
             None
         };
 
-        let compressed_data_manager = Arc::new(CompressedDataManager::new(
-            Arc::new(RwLock::new(data_storage_compactor)),
-            Arc::new(RwLock::new(data_transfer)),
-            data_folders.local_data_folder,
-            channels.clone(),
-            memory_pool.clone(),
-            wal_mode.clone(),
-        ));
+        let ingestion = Ingestion::try_new(
+            local_data_folder.clone(),
+            table_states.clone(),
+            maybe_write_ahead_log,
+            configuration_manager.ingested_reserved_memory_in_bytes(),
+            configuration_manager.buffer_size_threshold_in_bytes(),
+        )
+        .await?;
 
-        {
-            let runtime_handle = runtime_handle.clone();
-            let compressed_data_manager = compressed_data_manager.clone();
+        let maintenance = Maintenance::new(
+            local_data_folder.clone(),
+            data_folders.maybe_remote_data_folder.clone(),
+            table_states.clone(),
+            configuration_manager.optimize_target_file_size_in_bytes(),
+            configuration_manager.vacuum_retention_period_in_seconds(),
+            configuration_manager.transfer_batch_size_in_bytes(),
+        );
 
-            Self::start_threads(
-                configuration_manager.writer_threads(),
-                "Writer",
-                move || {
-                    if let Err(error) =
-                        compressed_data_manager.process_compressed_messages(runtime_handle)
-                    {
-                        error!("Failed to receive compressed message due to: {}", error);
-                    };
-                },
-                &mut join_handles,
-            )?;
-        }
-
-        Ok(Self {
-            uncompressed_data_manager,
-            compressed_data_manager,
-            memory_pool,
-            join_handles,
-            channels,
-            wal_mode,
-        })
+        Ok(Arc::new(Self {
+            local_data_folder,
+            table_states,
+            ingestion,
+            maintenance,
+        }))
     }
 
-    /// Start `num_threads` threads with `name` that executes `function` and whose [`JoinHandle`] is
-    /// added to `join_handles.
-    fn start_threads<F>(
-        num_threads: u8,
-        name: &str,
-        function: F,
-        join_handles: &mut Vec<JoinHandle<()>>,
-    ) -> Result<()>
-    where
-        F: FnOnce() + Send + Clone + 'static,
-    {
-        for thread_number in 0..num_threads {
-            let join_handle = thread::Builder::new()
-                .name(format!("{name} {thread_number}"))
-                .spawn(function.clone())?;
-
-            join_handles.push(join_handle);
-        }
-
-        Ok(())
+    /// Add the table with `table_metadata` as described in [`Ingestion::create_table()`].
+    pub(crate) async fn create_table(&self, table_metadata: Arc<TableMetadata>) -> Result<()> {
+        self.ingestion.create_table(table_metadata).await
     }
 
-    /// Pass `record_batch` to [`CompressedDataManager`]. Return [`Ok`] if `record_batch` was
-    /// successfully written to an Apache Parquet file, otherwise return [`ModelarDbServerError`].
-    pub(super) async fn insert_record_batch(
+    /// Ingest `record_batch` into the table with `table_name` as described in
+    /// [`Ingestion::ingest()`].
+    pub(crate) async fn ingest(&self, table_name: &str, record_batch: RecordBatch) -> Result<()> {
+        self.ingestion.ingest(table_name, record_batch).await
+    }
+
+    /// Flush the buffers of all tables as described in [`Ingestion::flush()`].
+    pub(crate) async fn flush(&self) -> Result<()> {
+        self.ingestion.flush().await
+    }
+
+    /// Replay the write-ahead log as described in [`Ingestion::replay_write_ahead_log()`].
+    pub(crate) async fn replay_write_ahead_log(&self) -> Result<()> {
+        self.ingestion.replay_write_ahead_log().await
+    }
+
+    /// Optimize the table with `table_name` as described in [`Maintenance::optimize_table()`].
+    pub(crate) async fn optimize_table(
         &self,
         table_name: &str,
-        record_batch: RecordBatch,
+        maybe_target_size_in_bytes: Option<u64>,
     ) -> Result<()> {
-        self.compressed_data_manager
-            .insert_record_batch(table_name, record_batch)
+        self.maintenance
+            .optimize_table(table_name, maybe_target_size_in_bytes)
             .await
     }
 
-    /// Pass `data_points` to [`UncompressedDataManager`]. Return [`Ok`] if all of the data points
-    /// were successfully inserted, otherwise return [`ModelarDbServerError`].
-    pub(super) async fn insert_data_points(
-        &mut self,
-        time_series_table_metadata: Arc<TimeSeriesTableMetadata>,
-        multivariate_data_points: RecordBatch,
-    ) -> Result<()> {
-        // Write to the write-ahead log if enabled to ensure termination never loses data.
-        let maybe_batch_id =
-            if let WalMode::Enabled(write_ahead_log) = &self.wal_mode {
-                // We use a read lock since the specific log file is locked internally before writing.
-                let write_ahead_log = write_ahead_log.read().await;
-                Some(write_ahead_log.append_to_table_log(
-                    &time_series_table_metadata.name,
-                    &multivariate_data_points,
-                )?)
-            } else {
-                None
-            };
-
-        self.insert_data_points_with_batch_id(
-            time_series_table_metadata,
-            multivariate_data_points,
-            maybe_batch_id,
-        )
+    /// Transfer the data of all tables as described in [`Maintenance::transfer()`].
+    pub(crate) async fn transfer(&self) -> Result<()> {
+        self.maintenance.transfer().await
     }
 
-    /// Pass `data_points` to [`UncompressedDataManager`] with an optional batch id given to the
-    /// data by the WAL. Return [`Ok`] if all of the data points were successfully inserted,
-    /// otherwise return [`ModelarDbServerError`].
-    pub(super) fn insert_data_points_with_batch_id(
-        &mut self,
-        time_series_table_metadata: Arc<TimeSeriesTableMetadata>,
-        multivariate_data_points: RecordBatch,
-        maybe_batch_id: Option<u64>,
-    ) -> Result<()> {
-        self.memory_pool
-            .wait_for_ingested_memory(multivariate_data_points.get_array_memory_size() as u64);
+    /// Delete all data in the table with `table_name` from the buffer, the write-ahead log if it is
+    /// enabled, and the local data folder. If the table does not exist or its data could not be
+    /// deleted, return [`ModelarDbServerError`](crate::error::ModelarDbServerError).
+    pub(crate) async fn truncate_table(&self, table_name: &str) -> Result<()> {
+        let table_state = self.table_states.get(table_name)?;
+        let _maintenance = table_state.maintenance.lock().await;
+        let mut buffer = table_state.buffer.write().await;
 
-        self.channels
-            .ingested_data_sender
-            .send(Message::Data(IngestedDataBuffer::new(
-                time_series_table_metadata,
-                multivariate_data_points,
-                maybe_batch_id,
-            )))
-            .map_err(|error| error.into())
-    }
-
-    /// Flush all the data the [`StorageEngine`] is currently storing in memory to disk. If all the
-    /// data is successfully flushed to disk, return [`Ok`], otherwise return
-    /// [`ModelarDbServerError`].
-    pub(super) async fn flush(&self) -> Result<()> {
-        self.channels.ingested_data_sender.send(Message::Flush)?;
-
-        // Wait until all the data in the storage engine has been flushed.
-        self.channels.result_receiver.recv()?
-    }
-
-    /// Transfer all the compressed data the [`StorageEngine`] is managing to the remote object store.
-    pub(super) async fn transfer(&mut self) -> Result<()> {
-        if let Some(data_transfer) = &*self.compressed_data_manager.data_transfer.read().await {
-            data_transfer.transfer_larger_than_threshold(0).await
-        } else {
-            Err(ModelarDbServerError::InvalidState(
-                "No remote object store available.".to_owned(),
-            ))
+        if table_state.is_dropped() {
+            return Err(table_does_not_exist_error(table_name));
         }
-    }
 
-    /// Flush all the data the [`StorageEngine`] is currently storing in memory to disk and stop all
-    /// the threads. If all the data is successfully flushed to disk and all the threads stopped,
-    /// return [`Ok`], otherwise return [`ModelarDbServerError`]. This method is purposely `&mut
-    /// self` instead of `self` so it can be called through an Arc.
-    pub(super) fn close(&mut self) -> Result<()> {
-        self.channels.ingested_data_sender.send(Message::Stop)?;
+        // The unflushed data is deleted first, so it cannot be flushed or replayed after the table
+        // is truncated.
+        self.ingestion
+            .truncate_unflushed_data(table_name, &mut buffer)
+            .await?;
 
-        // Wait until all the data in the storage engine has been flushed.
-        self.channels.result_receiver.recv()??;
-
-        self.join_handles
-            .drain(..)
-            .for_each(|join_handle: JoinHandle<()>| {
-                join_handle.join().expect("Thread should not panic.")
-            });
+        self.local_data_folder.truncate_table(table_name).await?;
 
         Ok(())
     }
 
-    /// Change the amount of memory for ingested data in bytes according to `value_change`.
-    pub(super) async fn adjust_ingested_remaining_memory_in_bytes(&self, value_change: i64) {
-        self.memory_pool.adjust_ingested_memory(value_change)
+    /// Drop the table with `table_name` by deleting its data from the buffer, its log from the
+    /// write-ahead log if it is enabled, and the table from the local data folder. If the table
+    /// does not exist or could not be dropped, return
+    /// [`ModelarDbServerError`](crate::error::ModelarDbServerError).
+    pub(crate) async fn drop_table(&self, table_name: &str) -> Result<()> {
+        let table_state = self.table_states.get(table_name)?;
+        let _maintenance = table_state.maintenance.lock().await;
+        let mut buffer = table_state.buffer.write().await;
+
+        if table_state.is_dropped() {
+            return Err(table_does_not_exist_error(table_name));
+        }
+
+        // The table is marked as dropped first, so data waiting to be ingested into it and the
+        // periodic maintenance skip it from now on.
+        table_state.mark_as_dropped();
+
+        self.ingestion
+            .drop_unflushed_data(table_name, &mut buffer)
+            .await?;
+
+        self.local_data_folder.drop_table(table_name).await?;
+        self.table_states.remove(table_name);
+
+        Ok(())
     }
 
-    /// Change the amount of memory for uncompressed data in bytes according to `value_change`.
-    /// Returns [`ModelarDbServerError`] if the memory cannot be updated because a buffer cannot be
-    /// spilled.
-    pub(super) async fn adjust_uncompressed_remaining_memory_in_bytes(
-        &self,
-        value_change: i64,
-    ) -> Result<()> {
-        self.uncompressed_data_manager
-            .adjust_uncompressed_remaining_memory_in_bytes(value_change)
+    /// Stop the periodic maintenance as described in [`Maintenance::stop()`], then stop ingesting
+    /// data and flush the buffers as described in [`Ingestion::close()`]. If a buffer could not be
+    /// flushed, return [`ModelarDbServerError`](crate::error::ModelarDbServerError).
+    pub(crate) async fn close(&self) -> Result<()> {
+        self.maintenance.stop().await;
+        self.ingestion.close().await
+    }
+
+    /// Return the amount of memory currently used for storing ingested data in bytes.
+    pub(crate) fn ingested_used_memory_in_bytes(&self) -> u64 {
+        self.ingestion.ingested_used_memory_in_bytes()
+    }
+
+    /// Set the amount of memory for storing ingested data as described in
+    /// [`Ingestion::set_ingested_reserved_memory_in_bytes()`].
+    pub(crate) fn set_ingested_reserved_memory_in_bytes(&self, new_value: u64) {
+        self.ingestion
+            .set_ingested_reserved_memory_in_bytes(new_value);
+    }
+
+    /// Set the buffer size threshold as described in
+    /// [`Ingestion::set_buffer_size_threshold_in_bytes()`].
+    pub(crate) fn set_buffer_size_threshold_in_bytes(&self, new_value: u64) {
+        self.ingestion.set_buffer_size_threshold_in_bytes(new_value);
+    }
+
+    /// Set the segment size threshold of the write-ahead log as described in
+    /// [`Ingestion::set_segment_size_threshold_in_bytes()`].
+    pub(crate) async fn set_segment_size_threshold_in_bytes(&self, new_value: u64) -> Result<()> {
+        self.ingestion
+            .set_segment_size_threshold_in_bytes(new_value)
             .await
     }
 
-    /// Change the amount of memory for compressed data in bytes according to `value_change`. If the
-    /// value is changed successfully return [`Ok`], otherwise return [`ModelarDbServerError`].
-    pub(super) async fn adjust_compressed_remaining_memory_in_bytes(
-        &self,
-        value_change: i64,
-    ) -> Result<()> {
-        self.compressed_data_manager
-            .adjust_compressed_remaining_memory_in_bytes(value_change)
-            .await
+    /// Set the transfer batch size as described in
+    /// [`Maintenance::set_transfer_batch_size_in_bytes()`].
+    pub(crate) fn set_transfer_batch_size_in_bytes(&self, new_value: Option<u64>) -> Result<()> {
+        self.maintenance.set_transfer_batch_size_in_bytes(new_value)
     }
 
-    /// Return the amount of memory available for ingested data in bytes.
-    pub(super) fn remaining_ingested_memory_in_bytes(&self) -> i64 {
-        self.memory_pool.remaining_ingested_memory_in_bytes()
-    }
-
-    /// Return the amount of memory available for uncompressed data in bytes.
-    pub(super) fn remaining_uncompressed_memory_in_bytes(&self) -> i64 {
-        self.memory_pool.remaining_uncompressed_memory_in_bytes()
-    }
-
-    /// Return the amount of memory available for compressed data in bytes.
-    pub(super) fn remaining_compressed_memory_in_bytes(&self) -> i64 {
-        self.memory_pool.remaining_compressed_memory_in_bytes()
-    }
-
-    /// Mark the table with `table_name` as dropped in the data transfer component. This will prevent
-    /// data related to the table from being transferred to the remote data folder.
-    pub(super) async fn mark_table_as_dropped(&self, table_name: &str) {
-        if let Some(ref mut data_transfer) =
-            *self.compressed_data_manager.data_transfer.write().await
-        {
-            data_transfer.mark_table_as_dropped(table_name)
-        }
-    }
-
-    /// Remove the table with `table_name` from the tables that are marked as dropped and clear the
-    /// size of the table in the data transfer component. Return the number of bytes that were cleared.
-    pub(super) async fn clear_table(&self, table_name: &str) -> u64 {
-        if let Some(ref mut data_transfer) =
-            *self.compressed_data_manager.data_transfer.write().await
-        {
-            data_transfer.clear_table(table_name)
-        } else {
-            0
-        }
-    }
-
-    /// Set the transfer batch size in the data transfer component to `new_value` if it exists. If a
-    /// data transfer component does not exist, or the value could not be changed, return
-    /// [`ModelarDbServerError`].
-    pub(super) async fn set_transfer_batch_size_in_bytes(
-        &self,
-        new_value: Option<u64>,
-    ) -> Result<()> {
-        if let Some(ref mut data_transfer) =
-            *self.compressed_data_manager.data_transfer.write().await
-        {
-            data_transfer
-                .set_transfer_batch_size_in_bytes(new_value)
-                .await
-        } else {
-            Err(ModelarDbServerError::InvalidState(
-                "Storage engine is not configured to transfer data.".to_owned(),
-            ))
-        }
-    }
-
-    /// Set the target file size used when automatically compacting a table's storage to `new_value`.
-    pub(super) async fn set_optimize_target_file_size_in_bytes(&self, new_value: u64) {
-        self.compressed_data_manager
-            .data_storage_compactor
-            .write()
-            .await
+    /// Set the optimize target file size as described in
+    /// [`Maintenance::set_optimize_target_file_size_in_bytes()`].
+    pub(crate) fn set_optimize_target_file_size_in_bytes(&self, new_value: u64) {
+        self.maintenance
             .set_optimize_target_file_size_in_bytes(new_value);
     }
 
-    /// Set the retention period used when automatically vacuuming a table during compaction to
-    /// `new_value`.
-    pub(super) async fn set_vacuum_retention_period_in_seconds(&self, new_value: u64) {
-        self.compressed_data_manager
-            .data_storage_compactor
-            .write()
-            .await
+    /// Set the vacuum retention period as described in
+    /// [`Maintenance::set_vacuum_retention_period_in_seconds()`].
+    pub(crate) fn set_vacuum_retention_period_in_seconds(&self, new_value: u64) {
+        self.maintenance
             .set_vacuum_retention_period_in_seconds(new_value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use clap::Parser;
+    use datafusion::arrow::compute;
+    use modelardb_test::table::{self, TABLE_NAME};
+    use modelardb_types::types::{Node, ServerMode};
+    use tempfile::TempDir;
+
+    use crate::ServerArgs;
+    use crate::cluster::ClusterMode;
+
+    /// Number of rows in the batches ingested by [`ingest_record_batch()`].
+    const ROW_COUNT: usize = 10;
+
+    // Tests for truncate_table().
+    #[tokio::test]
+    async fn test_truncate_table() {
+        let (_temp_dir, storage_engine) = create_storage_engine_with_table().await;
+
+        // Data should be deleted both from the Delta Lake and from the buffer.
+        ingest_record_batch(&storage_engine).await;
+        storage_engine.flush().await.unwrap();
+        ingest_record_batch(&storage_engine).await;
+
+        storage_engine.truncate_table(TABLE_NAME).await.unwrap();
+        storage_engine.flush().await.unwrap();
+
+        assert!(read_record_batch(&storage_engine).await.is_none());
+        assert_eq!(storage_engine.ingested_used_memory_in_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_truncate_missing_table() {
+        let (_temp_dir, storage_engine) = create_storage_engine().await;
+
+        let result = storage_engine.truncate_table(TABLE_NAME).await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("Invalid Argument Error: Table with name '{TABLE_NAME}' does not exist.")
+        );
+    }
+
+    // Tests for drop_table().
+    #[tokio::test]
+    async fn test_drop_table() {
+        let (_temp_dir, storage_engine) = create_storage_engine_with_table().await;
+        let table_state = storage_engine.table_states.get(TABLE_NAME).unwrap();
+
+        ingest_record_batch(&storage_engine).await;
+        storage_engine.drop_table(TABLE_NAME).await.unwrap();
+
+        assert!(table_state.is_dropped());
+        assert!(!storage_engine.table_states.contains(TABLE_NAME));
+        assert!(
+            !storage_engine
+                .local_data_folder
+                .table_exists(TABLE_NAME)
+                .await
+                .unwrap()
+        );
+        assert_eq!(storage_engine.ingested_used_memory_in_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_drop_missing_table() {
+        let (_temp_dir, storage_engine) = create_storage_engine().await;
+
+        let result = storage_engine.drop_table(TABLE_NAME).await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!("Invalid Argument Error: Table with name '{TABLE_NAME}' does not exist.")
+        );
+    }
+
+    // Tests for close().
+    #[tokio::test]
+    async fn test_close() {
+        let (_temp_dir, storage_engine) = create_storage_engine_with_table().await;
+
+        ingest_record_batch(&storage_engine).await;
+        storage_engine.close().await.unwrap();
+
+        let bounded_record_batch = modelardb_compression::apply_error_bounds(
+            &table::table_metadata(),
+            table::table_record_batch(ROW_COUNT),
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_record_batch(&storage_engine).await.unwrap(),
+            bounded_record_batch
+        );
+
+        // Data ingested after the storage engine is closed is rejected, so it is never lost.
+        let result = storage_engine
+            .ingest(TABLE_NAME, table::table_record_batch(ROW_COUNT))
+            .await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Invalid State Error: Data cannot be ingested since the storage engine is closed."
+        );
+    }
+
+    /// Create a [`StorageEngine`] as described in [`create_storage_engine()`] and create the table
+    /// created by [`table::TABLE_SQL`] in its local data folder and in the [`StorageEngine`].
+    async fn create_storage_engine_with_table() -> (TempDir, Arc<StorageEngine>) {
+        let (temp_dir, storage_engine) = create_storage_engine().await;
+        let table_metadata = table::table_metadata();
+
+        storage_engine
+            .local_data_folder
+            .create_table(&table_metadata)
+            .await
+            .unwrap();
+
+        storage_engine
+            .create_table(Arc::new(table_metadata))
+            .await
+            .unwrap();
+
+        (temp_dir, storage_engine)
+    }
+
+    /// Create a [`StorageEngine`] with the default settings and a local data folder in a
+    /// [`TempDir`].
+    async fn create_storage_engine() -> (TempDir, Arc<StorageEngine>) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let local_data_folder = Arc::new(DataFolder::open_local(temp_dir.path()).await.unwrap());
+
+        let data_folders =
+            DataFolders::new(local_data_folder.clone(), None, local_data_folder.clone());
+
+        let server_args = ServerArgs::parse_from(["modelardbd", "edge", "data"]);
+        let node = Node::new("edge".to_owned(), ServerMode::Edge);
+        let configuration_manager = ConfigurationManager::try_new(
+            local_data_folder,
+            ClusterMode::SingleNode(node),
+            server_args,
+        )
+        .await
+        .unwrap();
+
+        let storage_engine = StorageEngine::try_new(&data_folders, &configuration_manager)
+            .await
+            .unwrap();
+
+        (temp_dir, storage_engine)
+    }
+
+    /// Ingest a batch with [`ROW_COUNT`] rows into the table created by [`table::TABLE_SQL`].
+    async fn ingest_record_batch(storage_engine: &StorageEngine) {
+        storage_engine
+            .ingest(TABLE_NAME, table::table_record_batch(ROW_COUNT))
+            .await
+            .unwrap();
+    }
+
+    /// Return the data in the table created by [`table::TABLE_SQL`] in the local data folder of
+    /// `storage_engine` as one batch, or [`None`] if the table is empty.
+    async fn read_record_batch(storage_engine: &StorageEngine) -> Option<RecordBatch> {
+        let (record_batches, _file_paths) = storage_engine
+            .local_data_folder
+            .read_record_batches_and_file_paths(TABLE_NAME)
+            .await
+            .unwrap();
+
+        let first_record_batch = record_batches.first()?;
+        Some(compute::concat_batches(&first_record_batch.schema(), &record_batches).unwrap())
     }
 }

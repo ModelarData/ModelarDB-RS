@@ -25,7 +25,6 @@
 use std::sync::Arc;
 
 use modelardb_storage::data_folder::DataFolder;
-use modelardb_storage::write_ahead_log::WriteAheadLog;
 use modelardb_types::flight::protocol;
 use modelardb_types::functions;
 use modelardb_types::types::MAX_RETENTION_PERIOD_IN_SECONDS;
@@ -34,7 +33,6 @@ use object_store::{Error, ObjectStoreExt, PutPayload};
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use sysinfo::System;
-use tokio::sync::RwLock;
 
 use crate::ServerArgs;
 use crate::cluster::ClusterMode;
@@ -43,23 +41,15 @@ use crate::storage::StorageEngine;
 
 const CONFIGURATION_FILE_NAME: &str = "modelardbd.toml";
 
-/// The different possible modes for the write-ahead log, assigned when the server is started.
-#[derive(Clone)]
-pub(crate) enum WalMode {
-    Enabled(Arc<RwLock<WriteAheadLog>>),
-    Disabled,
-}
-
 /// The system's unparsed configuration file. The configuration file is stored in a data folder as
 /// [`CONFIGURATION_FILE_NAME`]. It should only be updated through a [`ConfigurationManager`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct ConfigurationFile {
-    /// Amount of memory to reserve for storing ingested time series.
+    /// Amount of memory to reserve for storing ingested data.
     ingested_reserved_memory: String,
-    /// Amount of memory to reserve for storing uncompressed data buffers.
-    uncompressed_reserved_memory: String,
-    /// Amount of memory to reserve for storing compressed data buffers.
-    compressed_reserved_memory: String,
+    /// The amount of data a table's buffer of ingested data can hold before it is written to the
+    /// local data folder.
+    buffer_size_threshold: String,
     /// The amount of data that is required before transferring a batch of data to the remote object
     /// store. If [`None`], data is only transferred on an explicit flush.
     transfer_batch_size: Option<String>,
@@ -87,12 +77,8 @@ impl ConfigurationFile {
             self.ingested_reserved_memory = value;
         }
 
-        if let Some(value) = args.uncompressed_reserved_memory {
-            self.uncompressed_reserved_memory = value;
-        }
-
-        if let Some(value) = args.compressed_reserved_memory {
-            self.compressed_reserved_memory = value;
+        if let Some(value) = args.buffer_size_threshold {
+            self.buffer_size_threshold = value;
         }
 
         if let Some(value) = args.transfer_batch_size {
@@ -137,9 +123,8 @@ impl ConfigurationFile {
 impl Default for ConfigurationFile {
     fn default() -> Self {
         Self {
-            ingested_reserved_memory: "10%".to_owned(),
-            uncompressed_reserved_memory: "10%".to_owned(),
-            compressed_reserved_memory: "30%".to_owned(),
+            ingested_reserved_memory: "50%".to_owned(),
+            buffer_size_threshold: "64 MIB".to_owned(),
             transfer_batch_size: Some("64 MIB".to_owned()),
             segment_size_threshold: "64 MIB".to_owned(),
             optimize_target_file_size: "64 MIB".to_owned(),
@@ -158,12 +143,11 @@ pub struct ConfigurationManager {
     /// The mode of the cluster used to determine the behaviour when starting the server,
     /// creating tables, updating the remote object store, and querying.
     cluster_mode: ClusterMode,
-    /// Amount of memory in bytes to reserve for storing ingested time series.
+    /// Amount of memory in bytes to reserve for storing ingested data.
     ingested_reserved_memory_in_bytes: u64,
-    /// Amount of memory in bytes to reserve for storing uncompressed data buffers.
-    uncompressed_reserved_memory_in_bytes: u64,
-    /// Amount of memory in bytes to reserve for storing compressed data buffers.
-    compressed_reserved_memory_in_bytes: u64,
+    /// The number of bytes a table's buffer of ingested data can hold before it is written to the
+    /// local data folder.
+    buffer_size_threshold_in_bytes: u64,
     /// The number of bytes that are required before transferring a batch of data to the remote
     /// object store. If [`None`], data is only transferred on an explicit flush.
     transfer_batch_size_in_bytes: Option<u64>,
@@ -178,18 +162,9 @@ pub struct ConfigurationManager {
     /// This is also the default value used when a VACUUM query is executed without an explicit
     /// retention period.
     vacuum_retention_period_in_seconds: u64,
-    /// Number of threads to allocate for converting multivariate time series to univariate
-    /// time series.
-    ingestion_threads: u8,
-    /// Number of threads to allocate for compressing univariate time series to segments.
-    compression_threads: u8,
-    /// Number of threads to allocate for writing segments to a local and/or remote data folder.
-    writer_threads: u8,
     /// Whether the write-ahead log is enabled. If enabled, data is logged before ingestion and the
     /// log is replayed on crash recovery.
     wal_enabled: bool,
-    /// The mode of the write-ahead log used to determine whether data is logged before ingestion.
-    wal_mode: WalMode,
 }
 
 impl ConfigurationManager {
@@ -239,14 +214,8 @@ impl ConfigurationManager {
             &configuration_file.ingested_reserved_memory,
             total_memory_in_bytes,
         )?;
-        let uncompressed_reserved_memory_in_bytes = functions::parse_size_argument(
-            &configuration_file.uncompressed_reserved_memory,
-            total_memory_in_bytes,
-        )?;
-        let compressed_reserved_memory_in_bytes = functions::parse_size_argument(
-            &configuration_file.compressed_reserved_memory,
-            total_memory_in_bytes,
-        )?;
+        let buffer_size_threshold_in_bytes =
+            functions::parse_size_argument(&configuration_file.buffer_size_threshold, None)?;
         let transfer_batch_size_in_bytes =
             if let Some(transfer_batch_size) = &configuration_file.transfer_batch_size {
                 Some(functions::parse_size_argument(transfer_batch_size, None)?)
@@ -259,30 +228,9 @@ impl ConfigurationManager {
             functions::parse_size_argument(&configuration_file.optimize_target_file_size, None)?;
         let vacuum_retention_period_in_seconds =
             functions::parse_time_argument(&configuration_file.vacuum_retention_period)?;
-        let ingestion_threads = 1;
-        let compression_threads = 1;
-        let writer_threads = 1;
         let wal_enabled = configuration_file.wal_enabled;
-        let wal_mode = if wal_enabled {
-            let write_ahead_log =
-                WriteAheadLog::try_new(&local_data_folder, segment_size_threshold_in_bytes).await?;
-
-            WalMode::Enabled(Arc::new(RwLock::new(write_ahead_log)))
-        } else {
-            WalMode::Disabled
-        };
 
         // Validate the values are correct before creating the ConfigurationManager.
-        // TODO: Add support for running multiple threads per component. The individual
-        //       components in the storage engine have not been validated with multiple threads, e.g.,
-        //       UncompressedDataManager may have race conditions finishing buffers if multiple
-        //       different data points are added by multiple different clients in parallel.
-        if ingestion_threads != 1 || compression_threads != 1 || writer_threads != 1 {
-            return Err(ModelarDbServerError::InvalidState(
-                "Only one thread per component is currently supported.".to_owned(),
-            ));
-        };
-
         if optimize_target_file_size_in_bytes == 0 {
             return Err(ModelarDbServerError::InvalidState(
                 "Optimize target file size must be greater than zero.".to_owned(),
@@ -303,49 +251,32 @@ impl ConfigurationManager {
             configuration_file,
             cluster_mode,
             ingested_reserved_memory_in_bytes,
-            uncompressed_reserved_memory_in_bytes,
-            compressed_reserved_memory_in_bytes,
+            buffer_size_threshold_in_bytes,
             transfer_batch_size_in_bytes,
             segment_size_threshold_in_bytes,
             optimize_target_file_size_in_bytes,
             vacuum_retention_period_in_seconds,
-            ingestion_threads,
-            compression_threads,
-            writer_threads,
             wal_enabled,
-            wal_mode,
         })
     }
+
     pub(crate) fn cluster_mode(&self) -> &ClusterMode {
         &self.cluster_mode
-    }
-
-    pub(crate) fn wal_mode(&self) -> &WalMode {
-        &self.wal_mode
     }
 
     pub(crate) fn ingested_reserved_memory_in_bytes(&self) -> u64 {
         self.ingested_reserved_memory_in_bytes
     }
 
-    /// Set the new value and update the amount of memory for ingested data in the storage
-    /// engine. If the new configuration could not be saved to the configuration file, return
+    /// Set the new value and update the amount of memory for ingested data in `storage_engine`. If
+    /// the new configuration could not be saved to the configuration file, return
     /// [`ModelarDbServerError`].
     pub(crate) async fn set_ingested_reserved_memory_in_bytes(
         &mut self,
         new_ingested_reserved_memory_in_bytes: u64,
-        storage_engine: Arc<RwLock<StorageEngine>>,
+        storage_engine: &StorageEngine,
     ) -> Result<()> {
-        // Since the storage engine only keeps track of the remaining reserved memory, calculate
-        // how much the value should change.
-        let value_change = new_ingested_reserved_memory_in_bytes as i64
-            - self.ingested_reserved_memory_in_bytes as i64;
-
-        storage_engine
-            .write()
-            .await
-            .adjust_ingested_remaining_memory_in_bytes(value_change)
-            .await;
+        storage_engine.set_ingested_reserved_memory_in_bytes(new_ingested_reserved_memory_in_bytes);
 
         self.ingested_reserved_memory_in_bytes = new_ingested_reserved_memory_in_bytes;
 
@@ -357,68 +288,25 @@ impl ConfigurationManager {
             .await
     }
 
-    pub(crate) fn uncompressed_reserved_memory_in_bytes(&self) -> u64 {
-        self.uncompressed_reserved_memory_in_bytes
+    pub(crate) fn buffer_size_threshold_in_bytes(&self) -> u64 {
+        self.buffer_size_threshold_in_bytes
     }
 
-    /// Set the new value and update the amount of memory for uncompressed data in the storage
-    /// engine. If the memory could not be updated because a buffer could not be spilled or if the
-    /// new configuration could not be saved to the configuration file, return
+    /// Set the new value and update the buffer size threshold in `storage_engine`. If the new
+    /// configuration could not be saved to the configuration file, return
     /// [`ModelarDbServerError`].
-    pub(crate) async fn set_uncompressed_reserved_memory_in_bytes(
+    pub(crate) async fn set_buffer_size_threshold_in_bytes(
         &mut self,
-        new_uncompressed_reserved_memory_in_bytes: u64,
-        storage_engine: Arc<RwLock<StorageEngine>>,
+        new_buffer_size_threshold_in_bytes: u64,
+        storage_engine: &StorageEngine,
     ) -> Result<()> {
-        // Since the storage engine only keeps track of the remaining reserved memory, calculate
-        // how much the value should change.
-        let value_change = new_uncompressed_reserved_memory_in_bytes as i64
-            - self.uncompressed_reserved_memory_in_bytes as i64;
+        storage_engine.set_buffer_size_threshold_in_bytes(new_buffer_size_threshold_in_bytes);
 
-        storage_engine
-            .write()
-            .await
-            .adjust_uncompressed_remaining_memory_in_bytes(value_change)
-            .await?;
-
-        self.uncompressed_reserved_memory_in_bytes = new_uncompressed_reserved_memory_in_bytes;
+        self.buffer_size_threshold_in_bytes = new_buffer_size_threshold_in_bytes;
 
         // Update the configuration file.
-        self.configuration_file.uncompressed_reserved_memory =
-            self.uncompressed_reserved_memory_in_bytes.to_string();
-        self.configuration_file
-            .save_to_toml(&self.local_data_folder)
-            .await
-    }
-
-    pub(crate) fn compressed_reserved_memory_in_bytes(&self) -> u64 {
-        self.compressed_reserved_memory_in_bytes
-    }
-
-    /// Set the new value and update the amount of memory for compressed data in the storage engine.
-    /// If the memory could not be updated because a buffer could not be saved to disk or if the new
-    /// configuration could not be saved to the configuration file, return [`ModelarDbServerError`].
-    pub(crate) async fn set_compressed_reserved_memory_in_bytes(
-        &mut self,
-        new_compressed_reserved_memory_in_bytes: u64,
-        storage_engine: Arc<RwLock<StorageEngine>>,
-    ) -> Result<()> {
-        // Since the storage engine only keeps track of the remaining reserved memory, calculate
-        // how much the value should change.
-        let value_change = new_compressed_reserved_memory_in_bytes as i64
-            - self.compressed_reserved_memory_in_bytes as i64;
-
-        storage_engine
-            .write()
-            .await
-            .adjust_compressed_remaining_memory_in_bytes(value_change)
-            .await?;
-
-        self.compressed_reserved_memory_in_bytes = new_compressed_reserved_memory_in_bytes;
-
-        // Update the configuration file.
-        self.configuration_file.compressed_reserved_memory =
-            self.compressed_reserved_memory_in_bytes.to_string();
+        self.configuration_file.buffer_size_threshold =
+            self.buffer_size_threshold_in_bytes.to_string();
         self.configuration_file
             .save_to_toml(&self.local_data_folder)
             .await
@@ -428,19 +316,15 @@ impl ConfigurationManager {
         self.transfer_batch_size_in_bytes
     }
 
-    /// Set the new value and update the transfer batch size in the storage engine. If the batch
-    /// size could not be updated or if the new configuration could not be saved to the
-    /// configuration file, return [`ModelarDbServerError`].
+    /// Set the new value and update the transfer batch size in `storage_engine`. If the batch size
+    /// could not be updated or if the new configuration could not be saved to the configuration
+    /// file, return [`ModelarDbServerError`].
     pub(crate) async fn set_transfer_batch_size_in_bytes(
         &mut self,
         new_transfer_batch_size_in_bytes: Option<u64>,
-        storage_engine: Arc<RwLock<StorageEngine>>,
+        storage_engine: &StorageEngine,
     ) -> Result<()> {
-        storage_engine
-            .write()
-            .await
-            .set_transfer_batch_size_in_bytes(new_transfer_batch_size_in_bytes)
-            .await?;
+        storage_engine.set_transfer_batch_size_in_bytes(new_transfer_batch_size_in_bytes)?;
 
         self.transfer_batch_size_in_bytes = new_transfer_batch_size_in_bytes;
 
@@ -453,31 +337,21 @@ impl ConfigurationManager {
             .await
     }
 
-    #[allow(dead_code)]
     pub(crate) fn segment_size_threshold_in_bytes(&self) -> u64 {
         self.segment_size_threshold_in_bytes
     }
 
-    /// Set the new value and update the segment size threshold in the write-ahead log. If the
-    /// new configuration could not be saved to the configuration file, return
-    /// [`ModelarDbServerError`].
+    /// Set the new value and update the segment size threshold of the write-ahead log in
+    /// `storage_engine`. If the write-ahead log is disabled or the new configuration could not be
+    /// saved to the configuration file, return [`ModelarDbServerError`].
     pub(crate) async fn set_segment_size_threshold_in_bytes(
         &mut self,
         new_segment_size_threshold_in_bytes: u64,
+        storage_engine: &StorageEngine,
     ) -> Result<()> {
-        let write_ahead_log = match self.wal_mode() {
-            WalMode::Enabled(write_ahead_log) => write_ahead_log.clone(),
-            WalMode::Disabled => {
-                return Err(ModelarDbServerError::InvalidState(
-                    "Cannot set segment size threshold when WAL is disabled.".to_owned(),
-                ));
-            }
-        };
-
-        write_ahead_log
-            .write()
-            .await
-            .set_segment_size_threshold_in_bytes(new_segment_size_threshold_in_bytes);
+        storage_engine
+            .set_segment_size_threshold_in_bytes(new_segment_size_threshold_in_bytes)
+            .await?;
 
         self.segment_size_threshold_in_bytes = new_segment_size_threshold_in_bytes;
 
@@ -499,7 +373,7 @@ impl ConfigurationManager {
     pub(crate) async fn set_optimize_target_file_size_in_bytes(
         &mut self,
         new_optimize_target_file_size_in_bytes: u64,
-        storage_engine: Arc<RwLock<StorageEngine>>,
+        storage_engine: &StorageEngine,
     ) -> Result<()> {
         if new_optimize_target_file_size_in_bytes == 0 {
             return Err(ModelarDbServerError::InvalidArgument(
@@ -508,10 +382,7 @@ impl ConfigurationManager {
         }
 
         storage_engine
-            .write()
-            .await
-            .set_optimize_target_file_size_in_bytes(new_optimize_target_file_size_in_bytes)
-            .await;
+            .set_optimize_target_file_size_in_bytes(new_optimize_target_file_size_in_bytes);
 
         self.optimize_target_file_size_in_bytes = new_optimize_target_file_size_in_bytes;
 
@@ -534,7 +405,7 @@ impl ConfigurationManager {
     pub(crate) async fn set_vacuum_retention_period_in_seconds(
         &mut self,
         new_vacuum_retention_period_in_seconds: u64,
-        storage_engine: Arc<RwLock<StorageEngine>>,
+        storage_engine: &StorageEngine,
     ) -> Result<()> {
         if new_vacuum_retention_period_in_seconds > MAX_RETENTION_PERIOD_IN_SECONDS {
             return Err(ModelarDbServerError::InvalidArgument(format!(
@@ -543,10 +414,7 @@ impl ConfigurationManager {
         }
 
         storage_engine
-            .write()
-            .await
-            .set_vacuum_retention_period_in_seconds(new_vacuum_retention_period_in_seconds)
-            .await;
+            .set_vacuum_retention_period_in_seconds(new_vacuum_retention_period_in_seconds);
 
         self.vacuum_retention_period_in_seconds = new_vacuum_retention_period_in_seconds;
 
@@ -557,16 +425,9 @@ impl ConfigurationManager {
             .save_to_toml(&self.local_data_folder)
             .await
     }
-    pub(crate) fn ingestion_threads(&self) -> u8 {
-        self.ingestion_threads
-    }
 
-    pub(crate) fn compression_threads(&self) -> u8 {
-        self.compression_threads
-    }
-
-    pub(crate) fn writer_threads(&self) -> u8 {
-        self.writer_threads
+    pub(crate) fn wal_enabled(&self) -> bool {
+        self.wal_enabled
     }
 
     /// Encode the current configuration into a [`Configuration`](protocol::Configuration)
@@ -574,13 +435,9 @@ impl ConfigurationManager {
     pub(crate) fn encode_and_serialize(&self) -> Vec<u8> {
         let configuration = protocol::Configuration {
             ingested_reserved_memory_in_bytes: self.ingested_reserved_memory_in_bytes,
-            uncompressed_reserved_memory_in_bytes: self.uncompressed_reserved_memory_in_bytes,
-            compressed_reserved_memory_in_bytes: self.compressed_reserved_memory_in_bytes,
+            buffer_size_threshold_in_bytes: self.buffer_size_threshold_in_bytes,
             transfer_batch_size_in_bytes: self.transfer_batch_size_in_bytes,
             segment_size_threshold_in_bytes: self.segment_size_threshold_in_bytes,
-            ingestion_threads: self.ingestion_threads as u32,
-            compression_threads: self.compression_threads as u32,
-            writer_threads: self.writer_threads as u32,
             wal_enabled: self.wal_enabled,
             optimize_target_file_size_in_bytes: self.optimize_target_file_size_in_bytes,
             vacuum_retention_period_in_seconds: self.vacuum_retention_period_in_seconds,
@@ -611,7 +468,8 @@ mod tests {
     #[tokio::test]
     async fn test_configuration_file_is_created_if_it_does_not_exist() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (_storage_engine, configuration_manager) = create_components(&temp_dir).await;
+        let (_storage_engine, configuration_manager) =
+            create_components(&temp_dir, default_args()).await;
 
         let configuration_from_manager = &configuration_manager.read().await.configuration_file;
         let configuration_from_file = configuration_from_file(&temp_dir).await;
@@ -627,8 +485,7 @@ mod tests {
 
         let input_configuration_file = ConfigurationFile {
             ingested_reserved_memory: "1".to_owned(),
-            uncompressed_reserved_memory: "1".to_owned(),
-            compressed_reserved_memory: "1".to_owned(),
+            buffer_size_threshold: "1".to_owned(),
             transfer_batch_size: Some("1".to_owned()),
             segment_size_threshold: "1".to_owned(),
             optimize_target_file_size: "1".to_owned(),
@@ -641,7 +498,8 @@ mod tests {
             .await
             .unwrap();
 
-        let (_storage_engine, configuration_manager) = create_components(&temp_dir).await;
+        let (_storage_engine, configuration_manager) =
+            create_components(&temp_dir, default_args()).await;
 
         let configuration_file_from_manager = configuration_manager
             .read()
@@ -783,22 +641,23 @@ mod tests {
     #[tokio::test]
     async fn test_set_ingested_reserved_memory_in_bytes() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (storage_engine, configuration_manager) = create_components(&temp_dir).await;
+        let (storage_engine, configuration_manager) =
+            create_components(&temp_dir, default_args()).await;
 
-        // The default is 10% of the system's memory.
+        // The default is 50% of the system's memory.
         assert_eq!(
             configuration_manager
                 .read()
                 .await
                 .ingested_reserved_memory_in_bytes(),
-            system::percentage_of_total_memory(10.0)
+            system::percentage_of_total_memory(50.0)
         );
 
         let new_value = 1024;
         configuration_manager
             .write()
             .await
-            .set_ingested_reserved_memory_in_bytes(new_value, storage_engine)
+            .set_ingested_reserved_memory_in_bytes(new_value, &storage_engine)
             .await
             .unwrap();
 
@@ -818,24 +677,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_set_uncompressed_reserved_memory_in_bytes() {
+    async fn test_set_buffer_size_threshold_in_bytes() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (storage_engine, configuration_manager) = create_components(&temp_dir).await;
+        let (storage_engine, configuration_manager) =
+            create_components(&temp_dir, default_args()).await;
 
-        // The default is 10% of the system's memory.
         assert_eq!(
             configuration_manager
                 .read()
                 .await
-                .uncompressed_reserved_memory_in_bytes(),
-            system::percentage_of_total_memory(10.0)
+                .buffer_size_threshold_in_bytes(),
+            64 * 1024 * 1024
         );
 
         let new_value = 1024;
         configuration_manager
             .write()
             .await
-            .set_uncompressed_reserved_memory_in_bytes(new_value, storage_engine)
+            .set_buffer_size_threshold_in_bytes(new_value, &storage_engine)
             .await
             .unwrap();
 
@@ -843,50 +702,13 @@ mod tests {
             configuration_manager
                 .read()
                 .await
-                .uncompressed_reserved_memory_in_bytes(),
+                .buffer_size_threshold_in_bytes(),
             new_value
         );
 
         let configuration_from_file = configuration_from_file(&temp_dir).await;
         assert_eq!(
-            configuration_from_file.uncompressed_reserved_memory,
-            new_value.to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_set_compressed_reserved_memory_in_bytes() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let (storage_engine, configuration_manager) = create_components(&temp_dir).await;
-
-        // The default is 30% of the system's memory.
-        assert_eq!(
-            configuration_manager
-                .read()
-                .await
-                .compressed_reserved_memory_in_bytes(),
-            system::percentage_of_total_memory(30.0)
-        );
-
-        let new_value = 1024;
-        configuration_manager
-            .write()
-            .await
-            .set_compressed_reserved_memory_in_bytes(new_value, storage_engine)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            configuration_manager
-                .read()
-                .await
-                .compressed_reserved_memory_in_bytes(),
-            new_value
-        );
-
-        let configuration_from_file = configuration_from_file(&temp_dir).await;
-        assert_eq!(
-            configuration_from_file.compressed_reserved_memory,
+            configuration_from_file.buffer_size_threshold,
             new_value.to_string()
         );
     }
@@ -894,7 +716,8 @@ mod tests {
     #[tokio::test]
     async fn test_set_transfer_batch_size_in_bytes() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (storage_engine, configuration_manager) = create_components(&temp_dir).await;
+        let (storage_engine, configuration_manager) =
+            create_components(&temp_dir, default_args()).await;
 
         assert_eq!(
             configuration_manager
@@ -908,7 +731,7 @@ mod tests {
         configuration_manager
             .write()
             .await
-            .set_transfer_batch_size_in_bytes(Some(new_value), storage_engine)
+            .set_transfer_batch_size_in_bytes(Some(new_value), &storage_engine)
             .await
             .unwrap();
 
@@ -931,7 +754,8 @@ mod tests {
     #[tokio::test]
     async fn test_set_segment_size_threshold_in_bytes() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (_storage_engine, configuration_manager) = create_components(&temp_dir).await;
+        let (storage_engine, configuration_manager) =
+            create_components(&temp_dir, default_args()).await;
 
         assert_eq!(
             configuration_manager
@@ -945,7 +769,7 @@ mod tests {
         configuration_manager
             .write()
             .await
-            .set_segment_size_threshold_in_bytes(new_value)
+            .set_segment_size_threshold_in_bytes(new_value, &storage_engine)
             .await
             .unwrap();
 
@@ -967,13 +791,13 @@ mod tests {
     #[tokio::test]
     async fn test_set_segment_size_threshold_in_bytes_with_wal_disabled() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (_storage_engine, configuration_manager) = create_components(&temp_dir).await;
-        configuration_manager.write().await.wal_mode = WalMode::Disabled;
+        let args = ServerArgs::parse_from(["modelardbd", "--wal-enabled", "false", "edge", "data"]);
+        let (storage_engine, configuration_manager) = create_components(&temp_dir, args).await;
 
         let result = configuration_manager
             .write()
             .await
-            .set_segment_size_threshold_in_bytes(1)
+            .set_segment_size_threshold_in_bytes(1, &storage_engine)
             .await;
 
         assert_eq!(
@@ -985,7 +809,8 @@ mod tests {
     #[tokio::test]
     async fn test_set_optimize_target_file_size_in_bytes() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (storage_engine, configuration_manager) = create_components(&temp_dir).await;
+        let (storage_engine, configuration_manager) =
+            create_components(&temp_dir, default_args()).await;
 
         assert_eq!(
             configuration_manager
@@ -999,7 +824,7 @@ mod tests {
         configuration_manager
             .write()
             .await
-            .set_optimize_target_file_size_in_bytes(new_value, storage_engine)
+            .set_optimize_target_file_size_in_bytes(new_value, &storage_engine)
             .await
             .unwrap();
 
@@ -1021,12 +846,13 @@ mod tests {
     #[tokio::test]
     async fn test_set_optimize_target_file_size_in_bytes_rejects_zero() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (storage_engine, configuration_manager) = create_components(&temp_dir).await;
+        let (storage_engine, configuration_manager) =
+            create_components(&temp_dir, default_args()).await;
 
         let result = configuration_manager
             .write()
             .await
-            .set_optimize_target_file_size_in_bytes(0, storage_engine)
+            .set_optimize_target_file_size_in_bytes(0, &storage_engine)
             .await;
 
         assert_eq!(
@@ -1038,7 +864,8 @@ mod tests {
     #[tokio::test]
     async fn test_set_vacuum_retention_period_in_seconds() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (storage_engine, configuration_manager) = create_components(&temp_dir).await;
+        let (storage_engine, configuration_manager) =
+            create_components(&temp_dir, default_args()).await;
 
         assert_eq!(
             configuration_manager
@@ -1052,7 +879,7 @@ mod tests {
         configuration_manager
             .write()
             .await
-            .set_vacuum_retention_period_in_seconds(new_value, storage_engine)
+            .set_vacuum_retention_period_in_seconds(new_value, &storage_engine)
             .await
             .unwrap();
 
@@ -1074,14 +901,15 @@ mod tests {
     #[tokio::test]
     async fn test_set_vacuum_retention_period_in_seconds_rejects_too_large_value() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let (storage_engine, configuration_manager) = create_components(&temp_dir).await;
+        let (storage_engine, configuration_manager) =
+            create_components(&temp_dir, default_args()).await;
 
         let result = configuration_manager
             .write()
             .await
             .set_vacuum_retention_period_in_seconds(
                 MAX_RETENTION_PERIOD_IN_SECONDS + 1,
-                storage_engine,
+                &storage_engine,
             )
             .await;
 
@@ -1101,13 +929,11 @@ mod tests {
         toml::from_str::<ConfigurationFile>(&file_content).unwrap()
     }
 
-    /// Create a [`StorageEngine`] and a [`ConfigurationManager`].
+    /// Create a [`StorageEngine`] and a [`ConfigurationManager`] with the settings in `args`.
     async fn create_components(
         temp_dir: &TempDir,
-    ) -> (
-        Arc<RwLock<StorageEngine>>,
-        Arc<RwLock<ConfigurationManager>>,
-    ) {
+        args: ServerArgs,
+    ) -> (Arc<StorageEngine>, Arc<RwLock<ConfigurationManager>>) {
         let local_url = temp_dir.path().to_str().unwrap();
         let local_data_folder = Arc::new(DataFolder::open_local_url(local_url).await.unwrap());
 
@@ -1126,25 +952,19 @@ mod tests {
             .await
             .unwrap();
 
-        let configuration_manager = Arc::new(RwLock::new(
-            ConfigurationManager::try_new(
-                local_data_folder.clone(),
-                ClusterMode::MultiNode(cluster),
-                default_args(),
-            )
+        let configuration_manager = ConfigurationManager::try_new(
+            local_data_folder.clone(),
+            ClusterMode::MultiNode(cluster),
+            args,
+        )
+        .await
+        .unwrap();
+
+        let storage_engine = StorageEngine::try_new(&data_folders, &configuration_manager)
             .await
-            .unwrap(),
-        ));
+            .unwrap();
 
-        let wal_mode = configuration_manager.read().await.wal_mode().clone();
-
-        let storage_engine = Arc::new(RwLock::new(
-            StorageEngine::try_new(data_folders, wal_mode, &configuration_manager)
-                .await
-                .unwrap(),
-        ));
-
-        (storage_engine, configuration_manager)
+        (storage_engine, Arc::new(RwLock::new(configuration_manager)))
     }
 
     fn default_args() -> ServerArgs {

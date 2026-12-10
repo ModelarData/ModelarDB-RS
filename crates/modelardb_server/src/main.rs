@@ -52,17 +52,15 @@ pub(crate) struct ServerArgs {
     #[arg(long, default_value_t = 9999, env = "MODELARDBD_PORT")]
     port: u16,
 
-    /// Amount of memory as an absolute memory amount or percentage of system memory to reserve for storing ingested time series.
+    /// Amount of memory as an absolute memory amount or percentage of system memory to reserve for
+    /// storing ingested data.
     #[arg(long, env = "MODELARDBD_INGESTED_RESERVED_MEMORY")]
     ingested_reserved_memory: Option<String>,
 
-    /// Amount of memory as an absolute memory amount or percentage of system memory for storing uncompressed data buffers.
-    #[arg(long, env = "MODELARDBD_UNCOMPRESSED_RESERVED_MEMORY")]
-    uncompressed_reserved_memory: Option<String>,
-
-    /// Amount of memory as an absolute memory amount or percentage of system memory for storing compressed data buffers.
-    #[arg(long, env = "MODELARDBD_COMPRESSED_RESERVED_MEMORY")]
-    compressed_reserved_memory: Option<String>,
+    /// Amount of data a table's buffer of ingested data can hold before it is written to the local
+    /// data folder.
+    #[arg(long, env = "MODELARDBD_BUFFER_SIZE_THRESHOLD")]
+    buffer_size_threshold: Option<String>,
 
     /// Size of data required before transferring a batch of data to the remote object store.
     /// If not set, data is only transferred on an explicit flush.
@@ -123,12 +121,11 @@ pub(crate) enum ServerMode {
 }
 
 /// Setup tracing that prints to stdout, parse the command line arguments to extract
-/// [`DataFolders`], construct a [`Context`] with the systems components, initialize the normal
-/// tables and time series tables in the Delta Lake, initialize a CTRL+C handler that flushes the
-/// data in memory to disk, and start the Apache Arrow Flight interface. Returns
-/// [`ModelarDbServerError`](error::ModelarDbServerError) if the command line arguments cannot be
-/// parsed, if the metadata cannot be read from the database, or if the Apache Arrow Flight
-/// interface cannot be started.
+/// [`DataFolders`], construct a [`Context`] with the systems components, register the tables in the
+/// Delta Lake, initialize a CTRL+C handler that flushes the data in memory to disk, and start the
+/// Apache Arrow Flight interface. Returns [`ModelarDbServerError`](error::ModelarDbServerError) if
+/// the command line arguments cannot be parsed, if the metadata cannot be read from the database,
+/// or if the Apache Arrow Flight interface cannot be started.
 #[tokio::main]
 async fn main() -> Result<()> {
     // Initialize a tracing layer that logs events to stdout. A small amount of code is duplicated
@@ -156,9 +153,8 @@ async fn main() -> Result<()> {
 
     let context = Arc::new(Context::try_new(data_folders, cluster_mode.clone(), args).await?);
 
-    // Register normal tables and time series tables.
-    context.register_normal_tables().await?;
-    context.register_time_series_tables().await?;
+    // Register the tables.
+    context.register_tables().await?;
 
     if let ClusterMode::MultiNode(cluster) = &cluster_mode {
         cluster.retrieve_and_create_tables(&context).await?;
@@ -167,7 +163,7 @@ async fn main() -> Result<()> {
     // Setup CTRL+C handler.
     setup_ctrl_c_handler(&context);
 
-    // Replay any data that was written to the storage engine but not compressed and saved to disk.
+    // Replay any data that was written to the storage engine but not saved to disk.
     context.replay_write_ahead_log().await?;
 
     // Start the Apache Arrow Flight interface.
@@ -176,9 +172,10 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Register a handler to execute when CTRL+C is pressed. The handler takes an exclusive lock for
-/// the storage engine, flushes the data the storage engine currently buffers, removes the node
-/// from the cluster if necessary, and terminates the system without releasing the lock.
+/// Register a handler to execute when CTRL+C is pressed. The handler closes the storage engine,
+/// which stops its periodic maintenance, rejects data ingested from then on, and flushes the data
+/// it currently buffers. It then removes the node from the cluster if necessary and terminates the
+/// system.
 fn setup_ctrl_c_handler(context: &Arc<Context>) {
     let ctrl_c_context = context.clone();
     tokio::spawn(async move {
@@ -186,8 +183,8 @@ fn setup_ctrl_c_handler(context: &Arc<Context>) {
         // registered as buffers otherwise cannot be flushed.
         tokio::signal::ctrl_c().await.unwrap();
 
-        // Stop the threads in the storage engine and close it.
-        ctrl_c_context.storage_engine.write().await.close().unwrap();
+        // Close the storage engine, so no data is ingested after the data it buffers is flushed.
+        ctrl_c_context.storage_engine.close().await.unwrap();
 
         // If running in a cluster, remove the node from the remote data folder.
         let configuration_manager = ctrl_c_context.configuration_manager.read().await;

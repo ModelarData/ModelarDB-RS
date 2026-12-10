@@ -13,160 +13,133 @@
  * limitations under the License.
  */
 
-//! Support for automatically compacting the compressed data stored on disk. As compressed data is
-//! saved, many small Apache Parquet files accumulate for each table. This component compacts a
-//! table by merging those small files into fewer larger ones and vacuuming the files left behind,
-//! reducing storage use and query time.
+//! Support for automatically compacting the data stored on disk. As ingested data is flushed, many
+//! small Apache Parquet files accumulate for each table. This component compacts a table by merging
+//! those small files into fewer larger ones and vacuuming the files left behind, reducing storage
+//! use and query time.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use dashmap::DashMap;
 use modelardb_storage::data_folder::DataFolder;
 use tracing::debug;
 
 use crate::error::Result;
 
 /// Compacts each table by merging the many small Apache Parquet files that accumulate for it into
-/// fewer larger files and vacuuming the files left behind. The component accumulates an estimate of
-/// how much compactable data each table has and, once the estimate reaches the target file size,
-/// compacts that table. The component only operates on the local data folder.
+/// fewer larger files and vacuuming the files left behind. A table is compacted once its files that
+/// are smaller than the target size reach the target size together. The component only operates on
+/// the local data folder.
 pub(super) struct DataStorageCompactor {
-    /// The data folder containing all compressed data managed by the
+    /// The data folder containing all data managed by the
     /// [`StorageEngine`](crate::storage::StorageEngine).
     local_data_folder: Arc<DataFolder>,
     /// The target size, in bytes, of the files produced when a table is optimized. A table is
-    /// compacted once its `estimated_compactable_size_in_bytes` reaches this size, so the same
+    /// compacted once its files that are smaller than this size reach it together, so the same
     /// value decides both when to compact and how large the optimized files are.
-    optimize_target_file_size_in_bytes: u64,
+    optimize_target_file_size_in_bytes: AtomicU64,
     /// The retention period, in seconds, used when a table is vacuumed as part of compaction.
     /// Note that a very low value can let the vacuum physically delete files that an in-progress
     /// query is still scanning, causing that query to fail.
-    vacuum_retention_period_in_seconds: u64,
-    /// Map from table names to an estimate of how many bytes each table has in files smaller than
-    /// the target size. The estimate over-approximates the on-disk size since it is increased by
-    /// the in-memory size of the compressed data, so it ignores the compression applied by Apache
-    /// Parquet. Note that it is not reduced when a table is truncated by the data transfer
-    /// component for simplicity.
-    estimated_compactable_size_in_bytes: DashMap<String, u64>,
+    vacuum_retention_period_in_seconds: AtomicU64,
 }
 
 impl DataStorageCompactor {
     /// Create a new [`DataStorageCompactor`] that compacts the tables in `local_data_folder`,
     /// producing files of approximately `optimize_target_file_size_in_bytes` bytes and vacuuming
-    /// with a retention period of `vacuum_retention_period_in_seconds` seconds. The estimate for
-    /// each table is initialized with the combined size of its files smaller than the target size,
-    /// so small files written before a restart are not forgotten. If the files in `local_data_folder`
-    /// could not be read, return [`ModelarDbServerError`](crate::error::ModelarDbServerError).
-    pub(super) async fn try_new(
+    /// with a retention period of `vacuum_retention_period_in_seconds` seconds.
+    pub(super) fn new(
         local_data_folder: Arc<DataFolder>,
         optimize_target_file_size_in_bytes: u64,
         vacuum_retention_period_in_seconds: u64,
-    ) -> Result<Self> {
-        let table_names = local_data_folder.table_names().await?;
-
-        let estimated_compactable_size_in_bytes = DashMap::with_capacity(table_names.len());
-        for table_name in table_names {
-            let compactable_size_in_bytes: u64 = local_data_folder
-                .table_file_sizes(&table_name)
-                .await?
-                .into_iter()
-                .filter(|size_in_bytes| *size_in_bytes < optimize_target_file_size_in_bytes)
-                .sum();
-
-            estimated_compactable_size_in_bytes.insert(table_name, compactable_size_in_bytes);
-        }
-
-        Ok(Self {
+    ) -> Self {
+        Self {
             local_data_folder,
-            optimize_target_file_size_in_bytes,
-            vacuum_retention_period_in_seconds,
-            estimated_compactable_size_in_bytes,
-        })
+            optimize_target_file_size_in_bytes: AtomicU64::new(optimize_target_file_size_in_bytes),
+            vacuum_retention_period_in_seconds: AtomicU64::new(vacuum_retention_period_in_seconds),
+        }
     }
 
-    /// Increase the estimated compactable size of the table with `table_name` by `size_in_bytes`.
-    /// If the estimate has reached `optimize_target_file_size_in_bytes`, the table is compacted.
-    /// The trigger assumes each newly written file is smaller than the target size. If the target
-    /// is set below the size of a typical file, compaction is attempted on nearly every write, but
-    /// is a harmless no-op. Returns [`Ok`] if the table did not need compacting or was compacted
-    /// successfully, otherwise [`ModelarDbServerError`](crate::error::ModelarDbServerError).
-    pub(super) async fn increase_estimated_compactable_size(
+    /// Compact the table with `table_name` if its files with the sizes in `file_sizes` that are
+    /// smaller than `optimize_target_file_size_in_bytes` reach it together. Returns [`Ok`] if the
+    /// table did not need compacting or was compacted successfully, otherwise
+    /// [`ModelarDbServerError`](crate::error::ModelarDbServerError).
+    pub(super) async fn compact_table_if_needed(
         &self,
         table_name: &str,
-        size_in_bytes: u64,
+        file_sizes: &[u64],
     ) -> Result<()> {
-        // entry() is not used as it would require the allocation of a new String for each lookup as
-        // it must be given as a K, while get_mut() accepts the key as a &K so one K can be used.
-        if !self
-            .estimated_compactable_size_in_bytes
-            .contains_key(table_name)
-        {
-            self.estimated_compactable_size_in_bytes
-                .insert(table_name.to_owned(), 0);
-        }
-        *self
-            .estimated_compactable_size_in_bytes
-            .get_mut(table_name)
-            .unwrap() += size_in_bytes;
+        let optimize_target_file_size_in_bytes = self.optimize_target_file_size_in_bytes();
 
-        let estimate_reached_target = *self
-            .estimated_compactable_size_in_bytes
-            .get(table_name)
-            .expect("table_name should have been added to estimated_compactable_size_in_bytes.")
-            .value()
-            >= self.optimize_target_file_size_in_bytes;
+        let compactable_size_in_bytes: u64 = file_sizes
+            .iter()
+            .filter(|size_in_bytes| **size_in_bytes < optimize_target_file_size_in_bytes)
+            .sum();
 
-        if estimate_reached_target {
-            self.compact_table(table_name).await?;
+        if compactable_size_in_bytes >= optimize_target_file_size_in_bytes {
+            self.compact_table(table_name, optimize_target_file_size_in_bytes)
+                .await?;
         }
 
         Ok(())
     }
 
     /// Compact the table with `table_name` by merging its small files into files of approximately
-    /// `optimize_target_file_size_in_bytes` bytes, vacuuming the files left behind, and resetting
-    /// the table's estimated compactable size. Note that the vacuum can physically delete files
-    /// that an in-progress query is still scanning if `vacuum_retention_period_in_seconds` is very
-    /// low. Returns [`Ok`] if the table was compacted successfully, otherwise
-    /// [`ModelarDbServerError`](crate::error::ModelarDbServerError).
-    async fn compact_table(&self, table_name: &str) -> Result<()> {
+    /// `optimize_target_file_size_in_bytes` bytes and vacuuming the files left behind. Note that
+    /// the vacuum can physically delete files that an in-progress query is still scanning if
+    /// `vacuum_retention_period_in_seconds` is very low. Returns [`Ok`] if the table was compacted
+    /// successfully, otherwise [`ModelarDbServerError`](crate::error::ModelarDbServerError).
+    async fn compact_table(
+        &self,
+        table_name: &str,
+        optimize_target_file_size_in_bytes: u64,
+    ) -> Result<()> {
         debug!("Compacting the storage of the table '{table_name}'.");
 
         self.local_data_folder
-            .optimize_table(table_name, Some(self.optimize_target_file_size_in_bytes))
+            .optimize_table(table_name, Some(optimize_target_file_size_in_bytes))
             .await?;
 
         self.local_data_folder
-            .vacuum_table(table_name, Some(self.vacuum_retention_period_in_seconds))
+            .vacuum_table(table_name, Some(self.vacuum_retention_period_in_seconds()))
             .await?;
-
-        // Reset the estimate so the next compaction only counts data written from now on.
-        *self
-            .estimated_compactable_size_in_bytes
-            .get_mut(table_name)
-            .expect("table_name should be in estimated_compactable_size_in_bytes.") = 0;
 
         Ok(())
     }
 
+    /// Return the target size, in bytes, of the files produced when a table is optimized.
+    fn optimize_target_file_size_in_bytes(&self) -> u64 {
+        self.optimize_target_file_size_in_bytes
+            .load(Ordering::Relaxed)
+    }
+
     /// Set the target size, in bytes, of the files produced when a table is optimized to
-    /// `new_optimize_target_file_size_in_bytes`. The new target takes effect the next time each
-    /// table is written to. Tables are not re-compacted here to keep configuration updates cheap
-    /// and to avoid having to re-check all files on disk to see if they are compactable.
+    /// `new_optimize_target_file_size_in_bytes`. The periodic maintenance only checks a table for
+    /// compaction again once its version has changed, so the new target is used for a table the
+    /// next time data is written to it or its files are changed.
     pub(super) fn set_optimize_target_file_size_in_bytes(
-        &mut self,
+        &self,
         new_optimize_target_file_size_in_bytes: u64,
     ) {
-        self.optimize_target_file_size_in_bytes = new_optimize_target_file_size_in_bytes;
+        self.optimize_target_file_size_in_bytes
+            .store(new_optimize_target_file_size_in_bytes, Ordering::Relaxed);
+    }
+
+    /// Return the retention period, in seconds, used when a table is vacuumed as part of
+    /// compaction.
+    fn vacuum_retention_period_in_seconds(&self) -> u64 {
+        self.vacuum_retention_period_in_seconds
+            .load(Ordering::Relaxed)
     }
 
     /// Set the retention period, in seconds, used when a table is vacuumed as part of compaction to
     /// `new_vacuum_retention_period_in_seconds`.
     pub(super) fn set_vacuum_retention_period_in_seconds(
-        &mut self,
+        &self,
         new_vacuum_retention_period_in_seconds: u64,
     ) {
-        self.vacuum_retention_period_in_seconds = new_vacuum_retention_period_in_seconds;
+        self.vacuum_retention_period_in_seconds
+            .store(new_vacuum_retention_period_in_seconds, Ordering::Relaxed);
     }
 }
 
@@ -174,176 +147,104 @@ impl DataStorageCompactor {
 mod tests {
     use super::*;
 
-    use modelardb_test::table::{self, TIME_SERIES_TABLE_NAME};
-    use tempfile::{self, TempDir};
+    use modelardb_test::data_folder;
+    use modelardb_test::table::{self, TABLE_NAME};
+    use tempfile::TempDir;
 
     const OPTIMIZE_TARGET_FILE_SIZE_IN_BYTES: u64 = 1024 * 1024;
     const VACUUM_RETENTION_PERIOD_IN_SECONDS: u64 = 0;
-    const BATCH_COUNT: u8 = 3;
+    const BATCH_COUNT: usize = 3;
 
-    // Tests for try_new().
+    // Tests for compact_table_if_needed().
     #[tokio::test]
-    async fn test_initialize_estimate_from_existing_small_files() {
-        let (_temp_dir, local_data_folder) = create_local_data_folder_with_table().await;
-        write_batches_to_table(&local_data_folder, BATCH_COUNT).await;
+    async fn test_compact_table_when_small_files_reach_target() {
+        let (temp_dir, compactor) = create_data_storage_compactor_with_files().await;
 
-        // The compactor is created after the data is written, so its estimate includes the small
-        // files already on disk.
-        let compactor = create_data_storage_compactor(local_data_folder.clone()).await;
-
-        let expected_estimate: u64 = local_data_folder
-            .table_file_sizes(TIME_SERIES_TABLE_NAME)
-            .await
-            .unwrap()
-            .into_iter()
-            .sum();
-        assert!(expected_estimate > 0);
-
-        assert_eq!(
-            *compactor
-                .estimated_compactable_size_in_bytes
-                .get(TIME_SERIES_TABLE_NAME)
-                .unwrap(),
-            expected_estimate
-        );
-    }
-
-    #[tokio::test]
-    async fn test_initialize_estimate_excludes_files_at_or_above_target() {
-        let (_temp_dir, local_data_folder) = create_local_data_folder_with_table().await;
-        write_batches_to_table(&local_data_folder, BATCH_COUNT).await;
-
-        // With a one-byte target, every existing file is already at or above the target, so none of
-        // them count towards the compactable backlog.
-        let compactor = DataStorageCompactor::try_new(local_data_folder.clone(), 1, 0)
-            .await
-            .unwrap();
-
-        assert_eq!(table_file_count(&local_data_folder), BATCH_COUNT);
-
-        assert_eq!(
-            *compactor
-                .estimated_compactable_size_in_bytes
-                .get(TIME_SERIES_TABLE_NAME)
-                .unwrap(),
-            0
-        );
-    }
-
-    // Tests for increase_estimated_compactable_size().
-    #[tokio::test]
-    async fn test_compact_table_when_estimate_reaches_target() {
-        let (_temp_dir, local_data_folder) = create_local_data_folder_with_table().await;
-        let compactor = create_data_storage_compactor(local_data_folder.clone()).await;
-
-        write_batches_to_table(&local_data_folder, BATCH_COUNT).await;
-
-        let initial_file_count = table_file_count(&local_data_folder);
-        assert_eq!(initial_file_count, BATCH_COUNT);
+        // A target that is equal to the total size of the files makes them compactable together.
+        let initial_file_sizes = table::file_sizes(&compactor.local_data_folder).await;
+        compactor.set_optimize_target_file_size_in_bytes(initial_file_sizes.iter().sum());
 
         compactor
-            .increase_estimated_compactable_size(
-                TIME_SERIES_TABLE_NAME,
-                OPTIMIZE_TARGET_FILE_SIZE_IN_BYTES,
-            )
+            .compact_table_if_needed(TABLE_NAME, &initial_file_sizes)
             .await
             .unwrap();
 
-        // The small files should have been compacted into a single file.
-        assert_eq!(table_file_count(&local_data_folder), 1);
+        // The small files should be merged into a single file and the merged files vacuumed.
+        assert_eq!(table::file_count(&compactor.local_data_folder).await, 1);
+        assert_eq!(table::files_in_table_folder(&temp_dir).len(), 2);
+    }
 
-        // The estimate should have been reset after compacting.
+    #[tokio::test]
+    async fn test_do_not_compact_table_when_small_files_are_below_target() {
+        let (temp_dir, compactor) = create_data_storage_compactor_with_files().await;
+
+        let file_sizes = table::file_sizes(&compactor.local_data_folder).await;
+        compactor
+            .compact_table_if_needed(TABLE_NAME, &file_sizes)
+            .await
+            .unwrap();
+
+        // No files should be merged since the small files do not reach the target together.
         assert_eq!(
-            *compactor
-                .estimated_compactable_size_in_bytes
-                .get(TIME_SERIES_TABLE_NAME)
-                .unwrap(),
-            0
+            table::files_in_table_folder(&temp_dir).len(),
+            BATCH_COUNT + 1
         );
     }
 
     #[tokio::test]
-    async fn test_do_not_compact_table_when_estimate_below_target() {
-        let (_temp_dir, local_data_folder) = create_local_data_folder_with_table().await;
-        let compactor = create_data_storage_compactor(local_data_folder.clone()).await;
+    async fn test_do_not_compact_table_when_files_are_at_or_above_target() {
+        let (temp_dir, compactor) = create_data_storage_compactor_with_files().await;
 
-        write_batches_to_table(&local_data_folder, BATCH_COUNT).await;
+        // With a one-byte target, every file is already at or above the target, so none of them
+        // are compactable.
+        compactor.set_optimize_target_file_size_in_bytes(1);
 
-        let initial_file_count = table_file_count(&local_data_folder);
-        assert_eq!(initial_file_count, BATCH_COUNT);
-
+        let file_sizes = table::file_sizes(&compactor.local_data_folder).await;
         compactor
-            .increase_estimated_compactable_size(
-                TIME_SERIES_TABLE_NAME,
-                OPTIMIZE_TARGET_FILE_SIZE_IN_BYTES - 1,
-            )
+            .compact_table_if_needed(TABLE_NAME, &file_sizes)
             .await
             .unwrap();
 
-        // No files should have been compacted since the estimate did not reach the target.
-        assert_eq!(table_file_count(&local_data_folder), initial_file_count);
-
-        // The estimate should have accumulated without being reset.
         assert_eq!(
-            *compactor
-                .estimated_compactable_size_in_bytes
-                .get(TIME_SERIES_TABLE_NAME)
-                .unwrap(),
-            OPTIMIZE_TARGET_FILE_SIZE_IN_BYTES - 1
+            table::files_in_table_folder(&temp_dir).len(),
+            BATCH_COUNT + 1
         );
     }
 
-    /// Create a [`DataFolder`] in a local [`TempDir`] containing a single time series table.
-    async fn create_local_data_folder_with_table() -> (TempDir, Arc<DataFolder>) {
+    // Tests for the settings.
+    #[tokio::test]
+    async fn test_set_optimize_target_file_size_in_bytes() {
+        let (_temp_dir, compactor) = create_data_storage_compactor_with_files().await;
+
+        compactor.set_optimize_target_file_size_in_bytes(1);
+
+        assert_eq!(compactor.optimize_target_file_size_in_bytes(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_set_vacuum_retention_period_in_seconds() {
+        let (_temp_dir, compactor) = create_data_storage_compactor_with_files().await;
+
+        compactor.set_vacuum_retention_period_in_seconds(1);
+
+        assert_eq!(compactor.vacuum_retention_period_in_seconds(), 1);
+    }
+
+    /// Create a [`DataStorageCompactor`] for a [`DataFolder`] in a local [`TempDir`] containing the
+    /// table created by [`table::TABLE_SQL`] with [`BATCH_COUNT`] small files.
+    async fn create_data_storage_compactor_with_files() -> (TempDir, DataStorageCompactor) {
         let temp_dir = tempfile::tempdir().unwrap();
-        let temp_dir_url = temp_dir.path().to_str().unwrap();
-        let local_data_folder = Arc::new(DataFolder::open_local_url(temp_dir_url).await.unwrap());
+        let local_data_folder =
+            Arc::new(data_folder::local_file_system_data_folder_with_table(temp_dir.path()).await);
 
-        let time_series_table_metadata = table::time_series_table_metadata();
-        local_data_folder
-            .create_time_series_table(&time_series_table_metadata)
-            .await
-            .unwrap();
+        table::write_files(&local_data_folder, BATCH_COUNT, 10).await;
 
-        (temp_dir, local_data_folder)
-    }
-
-    /// Write `batch_count` batches of compressed segments to the time series table in
-    /// `local_data_folder`, each as a separate file.
-    async fn write_batches_to_table(local_data_folder: &DataFolder, batch_count: u8) {
-        for _ in 0..batch_count {
-            local_data_folder
-                .write_record_batches(
-                    TIME_SERIES_TABLE_NAME,
-                    vec![table::compressed_segments_record_batch()],
-                )
-                .await
-                .unwrap();
-        }
-    }
-
-    /// Return the number of physical Apache Parquet files in the partition for the first field
-    /// column and the time series in the time series table in `local_data_folder`.
-    fn table_file_count(local_data_folder: &DataFolder) -> u8 {
-        let partition_path = format!(
-            "{}/tables/{}/field_column=0/tag=tag",
-            local_data_folder.location(),
-            TIME_SERIES_TABLE_NAME
-        );
-
-        std::fs::read_dir(partition_path).unwrap().count() as u8
-    }
-
-    /// Create a [`DataStorageCompactor`] that compacts the tables in `local_data_folder`.
-    async fn create_data_storage_compactor(
-        local_data_folder: Arc<DataFolder>,
-    ) -> DataStorageCompactor {
-        DataStorageCompactor::try_new(
+        let compactor = DataStorageCompactor::new(
             local_data_folder,
             OPTIMIZE_TARGET_FILE_SIZE_IN_BYTES,
             VACUUM_RETENTION_PERIOD_IN_SECONDS,
-        )
-        .await
-        .unwrap()
+        );
+
+        (temp_dir, compactor)
     }
 }

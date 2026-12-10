@@ -24,16 +24,16 @@ use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use arrow::datatypes::Schema;
+use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use datafusion::common::DFSchema;
 use datafusion::execution::RecordBatchStream;
 use modelardb_storage::parser::tokenize_and_parse_sql_expression;
-use modelardb_types::types::{ErrorBound, GeneratedColumn, TimeSeriesTableMetadata};
+use modelardb_types::types::{ColumnMetadata, ErrorBound, GeneratedColumn, TableMetadata};
 
 use crate::error::{ModelarDbEmbeddedError, Result};
-use crate::{Aggregate, TableType};
+use crate::record_batch_stream_to_record_batch;
 
 /// Different types of ModelarDB instances that the Operations API can interact with.
 #[derive(Debug)]
@@ -71,8 +71,16 @@ pub trait Operations: Sync + Send {
     /// Returns the type of the ModelarDB instance that this [`Operations`] instance interacts with.
     async fn modelardb_type(&mut self) -> Result<ModelarDBType>;
 
-    /// Creates a table with the name in `table_name` and the information in `table_type`.
-    async fn create(&mut self, table_name: &str, table_type: TableType) -> Result<()>;
+    /// Creates a table with the name in `table_name`, the columns in `schema`, the error bounds in
+    /// `error_bounds`, and the generated column expressions in `generated_columns`. Columns without
+    /// an error bound or a generated column expression are stored losslessly.
+    async fn create(
+        &mut self,
+        table_name: &str,
+        schema: Schema,
+        error_bounds: HashMap<String, ErrorBound>,
+        generated_columns: HashMap<String, String>,
+    ) -> Result<()>;
 
     /// Returns the name of all the tables.
     async fn tables(&mut self) -> Result<Vec<String>>;
@@ -80,54 +88,44 @@ pub trait Operations: Sync + Send {
     /// Returns the schema of the table with the name in `table_name`.
     async fn schema(&mut self, table_name: &str) -> Result<Schema>;
 
-    /// Writes the data in `uncompressed_data` to the table with the name in `table_name`.
-    async fn write(&mut self, table_name: &str, uncompressed_data: RecordBatch) -> Result<()>;
+    /// Writes the data in `data` to the table with the name in `table_name`. The error bounds of
+    /// the table are applied to the data.
+    async fn write(&mut self, table_name: &str, data: RecordBatch) -> Result<()>;
 
     /// Executes the SQL in `sql` and returns the result as a [`RecordBatchStream`].
     async fn read(&mut self, sql: &str) -> Result<Pin<Box<dyn RecordBatchStream + Send>>>;
 
-    /// Executes the SQL in `sql` and writes the result to the normal table with the name in
-    /// `target_table_name` in `target`. Note that data can be copied from both normal tables and
-    /// time series tables but only to normal tables. This is to not lossy compress data multiple times.
+    /// Executes the SQL in `sql` and writes the result to the table with the name in
+    /// `target_table_name` in `target` with [`Operations::write()`]. The error bounds of the target
+    /// table are applied to the result, so data copied from a table with error bounds can deviate
+    /// more than either bound. If the SQL could not be executed or the result could not be written
+    /// to the target table, [`ModelarDbEmbeddedError`] is returned.
     async fn copy(
         &mut self,
         sql: &str,
         target: &mut dyn Operations,
         target_table_name: &str,
-    ) -> Result<()>;
+    ) -> Result<()> {
+        let record_batch_stream = self.read(sql).await?;
+        let record_batch = record_batch_stream_to_record_batch(record_batch_stream).await?;
 
-    /// Reads data from the time series table with the name in `table_name` and returns it as a
-    /// [`RecordBatchStream`]. The remaining parameters optionally specify which subset of the data
-    /// to read.
-    async fn read_time_series_table(
-        &mut self,
-        table_name: &str,
-        columns: &[(String, Aggregate)],
-        group_by: &[String],
-        maybe_start_time: Option<&str>,
-        maybe_end_time: Option<&str>,
-        tags: HashMap<String, String>,
-    ) -> Result<Pin<Box<dyn RecordBatchStream + Send>>>;
+        // An empty result is not written since there is nothing to copy.
+        if record_batch.num_rows() == 0 {
+            return Ok(());
+        }
 
-    /// Copy the data from the time series table with the name in `source_table_name` in `self` to the
-    /// time series table with the name in `target_table_name` in `target`. Note that duplicate
-    /// data is not deleted.
-    async fn copy_time_series_table(
-        &self,
-        source_table_name: &str,
-        target: &dyn Operations,
-        target_table_name: &str,
-        maybe_start_time: Option<&str>,
-        maybe_end_time: Option<&str>,
-        tags: HashMap<String, String>,
-    ) -> Result<()>;
+        target.write(target_table_name, record_batch).await
+    }
 
-    /// Move all data from the table with the name in `source_table_name` in `self` to the table with
-    /// the name in `target_table_name` in `target`.
+    /// Move all data from the table with the name in `source_table_name` in `self` to the table
+    /// with the name in `target_table_name` in `target` by writing the stored columns to `target`
+    /// and then removing them from the source table. Data written to the source table during the
+    /// move is not removed. The error bounds of the target table are applied to the data, so data
+    /// moved from a table with error bounds can deviate more than either bound.
     async fn r#move(
         &mut self,
         source_table_name: &str,
-        target: &dyn Operations,
+        target: &mut dyn Operations,
         target_table_name: &str,
     ) -> Result<()>;
 
@@ -156,109 +154,79 @@ pub trait Operations: Sync + Send {
     ) -> Result<()>;
 }
 
-/// Use the time series table metadata in `table_name`, `schema`, `error_bounds`, and `generated_columns`
-/// to create [`TimeSeriesTableMetadata`]. If the metadata is valid, return [`TimeSeriesTableMetadata`],
-/// otherwise return [`ModelarDbEmbeddedError`].
-fn try_new_time_series_table_metadata(
+/// Return the [`TableMetadata`] of the table with `table_name`, the columns in `schema`, the error
+/// bounds in `error_bounds`, and the generated column expressions in `generated_columns`. Columns
+/// without an error bound or a generated column expression are stored losslessly. Strings and
+/// binaries use view types since Delta Lake writes and returns them as view types. If a column has
+/// both an error bound and a generated column expression, a name in `error_bounds` or
+/// `generated_columns` is not a column in `schema`, or the metadata is invalid,
+/// [`ModelarDbEmbeddedError`] is returned.
+fn try_new_table_metadata(
     table_name: &str,
     schema: Schema,
     mut error_bounds: HashMap<String, ErrorBound>,
-    generated_columns: HashMap<String, String>,
-) -> Result<TimeSeriesTableMetadata> {
-    let schema = Arc::new(schema);
-    let df_schema: DFSchema = schema.clone().try_into()?;
+    mut generated_columns: HashMap<String, String>,
+) -> Result<TableMetadata> {
+    let fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let data_type = match field.data_type() {
+                DataType::Utf8 | DataType::LargeUtf8 => DataType::Utf8View,
+                DataType::Binary | DataType::LargeBinary => DataType::BinaryView,
+                data_type => data_type.clone(),
+            };
 
-    let mut error_bounds_all = Vec::with_capacity(schema.fields().len());
-    let mut generated_columns_all = Vec::with_capacity(schema.fields().len());
-    for field in schema.fields() {
-        error_bounds_all.push(
-            error_bounds
-                .remove(field.name())
-                .unwrap_or(ErrorBound::Lossless),
-        );
-
-        if let Some(sql_expr) = generated_columns.get(field.name()) {
-            let expr = tokenize_and_parse_sql_expression(sql_expr, &df_schema)?;
-            generated_columns_all.push(Some(GeneratedColumn::try_from_expr(expr, &df_schema)?));
-        } else {
-            generated_columns_all.push(None);
-        }
-    }
-
-    TimeSeriesTableMetadata::try_new(
-        table_name.to_owned(),
-        schema,
-        error_bounds_all,
-        generated_columns_all,
-    )
-    .map_err(|error| error.into())
-}
-
-/// Constructs an SQL query to read data from the time series table with the name in `table_name`.
-/// The remaining parameters optionally specify which subset of the data to read.
-pub(super) fn generate_read_time_series_table_sql(
-    table_name: &str,
-    schema: &Schema,
-    columns: &[(String, Aggregate)],
-    group_by: &[String],
-    maybe_start_time: Option<&str>,
-    maybe_end_time: Option<&str>,
-    mut tags: HashMap<String, String>,
-) -> String {
-    // Construct the SELECT clause.
-    let mut select_clause_values = vec![];
-
-    for (column, aggregate) in columns {
-        match aggregate {
-            Aggregate::None => select_clause_values.push(column.to_owned()),
-            Aggregate::Count => select_clause_values.push(format!("COUNT({column})")),
-            Aggregate::Min => select_clause_values.push(format!("MIN({column})")),
-            Aggregate::Max => select_clause_values.push(format!("MAX({column})")),
-            Aggregate::Sum => select_clause_values.push(format!("SUM({column})")),
-            Aggregate::Avg => select_clause_values.push(format!("AVG({column})")),
-        }
-    }
-
-    // Construct the WHERE clause.
-    let mut where_clause_values: Vec<String> = tags
-        .drain()
-        .map(|(name, value)| format!("{name} = '{value}'"))
+            field.as_ref().clone().with_data_type(data_type)
+        })
         .collect();
 
-    if let Some(start_time) = maybe_start_time {
-        where_clause_values.push(format!("'{start_time}' <= timestamp"));
+    let query_schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+    let df_query_schema: DFSchema = query_schema.clone().try_into()?;
+
+    let mut column_metadata = Vec::with_capacity(query_schema.fields().len());
+    for field in query_schema.fields() {
+        let maybe_error_bound = error_bounds.remove(field.name());
+        let maybe_sql_expr = generated_columns.remove(field.name());
+
+        let metadata = match (maybe_error_bound, maybe_sql_expr) {
+            (Some(_error_bound), Some(_sql_expr)) => {
+                return Err(ModelarDbEmbeddedError::InvalidArgument(format!(
+                    "The column '{}' cannot have both an error bound and a generated column \
+                     expression.",
+                    field.name()
+                )));
+            }
+            (Some(error_bound), None) => ColumnMetadata::Stored(error_bound),
+            (None, Some(sql_expr)) => {
+                let expr = tokenize_and_parse_sql_expression(&sql_expr, &df_query_schema)?;
+                let generated_column = GeneratedColumn::try_from_expr(expr, &df_query_schema)?;
+                ColumnMetadata::Generated(generated_column)
+            }
+            (None, None) => ColumnMetadata::Stored(ErrorBound::Lossless),
+        };
+
+        column_metadata.push(metadata);
     }
 
-    if let Some(end_time) = maybe_end_time {
-        where_clause_values.push(format!("timestamp <= '{end_time}'"));
+    // The names that are left are not columns in the schema. They are sorted so the error message
+    // does not depend on the order of the maps.
+    let mut unknown_column_names: Vec<String> = error_bounds
+        .into_keys()
+        .chain(generated_columns.into_keys())
+        .map(|column_name| format!("'{column_name}'"))
+        .collect();
+
+    if !unknown_column_names.is_empty() {
+        unknown_column_names.sort();
+        unknown_column_names.dedup();
+
+        return Err(ModelarDbEmbeddedError::InvalidArgument(format!(
+            "The schema does not contain {}.",
+            unknown_column_names.join(", ")
+        )));
     }
 
-    // Set default value if no value is provided.
-    if select_clause_values.is_empty() {
-        schema
-            .fields()
-            .iter()
-            .for_each(|field| select_clause_values.push(field.name().to_owned()));
-    }
-
-    // Construct the full SQL query.
-    let where_clause = if where_clause_values.is_empty() {
-        "".to_owned()
-    } else {
-        "WHERE ".to_owned() + &where_clause_values.join(" AND ")
-    };
-
-    let group_by_clause = if group_by.is_empty() {
-        "".to_owned()
-    } else {
-        "GROUP BY ".to_owned() + &group_by.join(", ")
-    };
-
-    format!(
-        "SELECT {} FROM {} {} {}",
-        select_clause_values.join(", "),
-        table_name,
-        where_clause,
-        group_by_clause
-    )
+    TableMetadata::try_new(table_name.to_owned(), query_schema, column_metadata)
+        .map_err(|error| error.into())
 }

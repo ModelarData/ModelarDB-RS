@@ -24,49 +24,40 @@ use std::path::Path as StdPath;
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, ArrowPrimitiveType, BinaryViewArray, BooleanArray, Float32Array, Int16Array,
-    RecordBatch, StringViewArray,
+    Array, ArrayRef, BinaryViewArray, BooleanArray, Float32Array, Int32Array, RecordBatch,
+    StringViewArray,
 };
 use arrow::datatypes::{DataType, Field, Schema};
 use chrono::TimeDelta;
 use dashmap::DashMap;
 use datafusion::catalog::TableProvider;
-use datafusion::common::{DFSchema, TableReference, ToDFSchema};
+use datafusion::common::{TableReference, ToDFSchema};
 use datafusion::datasource::sink::DataSink;
 use datafusion::logical_expr::{Expr, lit};
 use datafusion::prelude::{SessionContext, col};
 use datafusion_proto::bytes::Serializeable;
 use delta_kernel::engine::arrow_conversion::TryIntoKernel;
-use deltalake::kernel::StructField;
+use deltalake::kernel::transaction::CommitBuilder;
+use deltalake::kernel::{Action, StructField};
 use deltalake::operations::create::CreateBuilder;
-use deltalake::protocol::SaveMode;
-use deltalake::{DeltaTable, DeltaTableError};
+use deltalake::protocol::{DeltaOperation, SaveMode};
+use deltalake::{DeltaTable, DeltaTableError, TableProperty};
 use futures::{StreamExt, TryStreamExt};
 use modelardb_types::functions::{try_convert_bytes_to_schema, try_convert_schema_to_bytes};
-use modelardb_types::schemas::{COMPRESSED_SCHEMA, FIELD_COLUMN};
 use modelardb_types::types::{
-    ArrowValue, CloudCredentials, ErrorBound, GeneratedColumn, MAX_RETENTION_PERIOD_IN_SECONDS,
-    TimeSeriesTableMetadata,
+    CloudCredentials, ColumnMetadata, ErrorBound, GeneratedColumn, MAX_RETENTION_PERIOD_IN_SECONDS,
+    TableMetadata,
 };
+use object_store::ObjectStore;
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
 use url::Url;
 
 use crate::data_folder::delta_table_writer::DeltaTableWriter;
 use crate::error::{ModelarDbStorageError, Result};
-use crate::query::normal_table::NormalTable;
-use crate::{
-    METADATA_FOLDER, TABLE_FOLDER, sql_and_concat,
-    writer_properties_for_metadata_and_normal_tables, writer_properties_for_time_series_table,
-};
-
-/// Types of tables supported by ModelarDB.
-enum TableType {
-    NormalTable,
-    TimeSeriesTable,
-}
+use crate::query::modelardb_table::ModelarDbTable;
+use crate::{METADATA_FOLDER, TABLE_FOLDER, sql_and_concat};
 
 /// Functionality for managing Delta Lake tables in a local folder or an object store. A single
 /// instance should be shared through an [`Arc`], so the cache and session context are only
@@ -261,27 +252,19 @@ impl DataFolder {
         Ok(data_folder)
     }
 
-    /// If they do not already exist, create the tables in the Delta Lake for normal table and time
-    /// series table metadata and register them with the Apache DataFusion session context.
-    /// * The `normal_table_metadata` table contains the metadata for normal tables.
-    /// * The `time_series_table_metadata` table contains the main metadata for time series tables.
-    /// * The `time_series_table_field_columns` table contains the name, index, error bound value,
-    ///   whether error bound is relative, and generation expression of the field columns in each
-    ///   time series table.
+    /// If they do not already exist, create the tables in the Delta Lake for table metadata and
+    /// register them with the Apache DataFusion session context.
+    /// * The `table_metadata` table contains the name and query schema of each table.
+    /// * The `column_metadata` table contains the name, index, error bound, and generated column
+    ///   expression of each column that has an error bound or is generated. Columns without a row
+    ///   are stored losslessly.
     ///
     /// If the tables exist or were created, return [`Ok`], otherwise return
     /// [`ModelarDbStorageError`].
     async fn create_and_register_metadata_tables(&self) -> Result<()> {
-        // Create and register the normal_table_metadata table if it does not exist.
+        // Create and register the table_metadata table if it does not exist.
         self.create_and_register_metadata_table(
-            "normal_table_metadata",
-            &Schema::new(vec![Field::new("table_name", DataType::Utf8View, false)]),
-        )
-        .await?;
-
-        // Create and register the time_series_table_metadata table if it does not exist.
-        self.create_and_register_metadata_table(
-            "time_series_table_metadata",
+            "table_metadata",
             &Schema::new(vec![
                 Field::new("table_name", DataType::Utf8View, false),
                 Field::new("query_schema", DataType::Binary, false),
@@ -289,17 +272,17 @@ impl DataFolder {
         )
         .await?;
 
-        // Create and register the time_series_table_field_columns table if it does not exist. Note
-        // that column_index will only use a maximum of 10 bits. generated_column_expr is NULL if
-        // the fields are stored as segments.
+        // Create and register the column_metadata table if it does not exist. error_bound_value and
+        // error_bound_is_relative are NULL for generated columns, and generated_column_expr is NULL
+        // for stored columns.
         self.create_and_register_metadata_table(
-            "time_series_table_field_columns",
+            "column_metadata",
             &Schema::new(vec![
                 Field::new("table_name", DataType::Utf8View, false),
                 Field::new("column_name", DataType::Utf8View, false),
-                Field::new("column_index", DataType::Int16, false),
-                Field::new("error_bound_value", DataType::Float32, false),
-                Field::new("error_bound_is_relative", DataType::Boolean, false),
+                Field::new("column_index", DataType::Int32, false),
+                Field::new("error_bound_value", DataType::Float32, true),
+                Field::new("error_bound_is_relative", DataType::Boolean, true),
                 Field::new("generated_column_expr", DataType::Binary, true),
             ]),
         )
@@ -327,8 +310,17 @@ impl DataFolder {
             )
             .await?;
 
+        // Metadata tables are stored losslessly and have no generated columns.
+        let table_metadata = TableMetadata::try_new(
+            table_name.to_owned(),
+            Arc::new(schema.clone()),
+            vec![ColumnMetadata::Stored(ErrorBound::Lossless); schema.fields().len()],
+        )?;
+
         let table_reference = TableReference::partial("metadata", table_name);
-        let metadata_table = Arc::new(NormalTable::try_new(delta_table, None).await?);
+        let metadata_table =
+            Arc::new(ModelarDbTable::try_new(delta_table, Arc::new(table_metadata), None).await?);
+
         self.session_context
             .register_table(table_reference, metadata_table)?;
 
@@ -353,187 +345,43 @@ impl DataFolder {
         self.object_store.clone()
     }
 
-    /// Register all normal tables and time series tables in `self` with its [`SessionContext`].
-    /// `data_sink` is set as the [`DataSink`] for all of the tables. If the tables could not be
-    /// registered, [`ModelarDbStorageError`] is returned.
+    /// Register all tables in `self` with its [`SessionContext`]. `data_sink` is set as the
+    /// [`DataSink`] for all the tables. If the tables could not be registered,
+    /// [`ModelarDbStorageError`] is returned.
     pub async fn register_tables(&self, data_sink: Arc<dyn DataSink>) -> Result<()> {
-        // Register normal tables.
-        for normal_table_name in self.normal_table_names().await? {
-            let delta_table = self.delta_table(&normal_table_name).await?;
+        for table_metadata in self.table_metadata().await? {
+            let delta_table = self.delta_table(&table_metadata.name).await?;
 
-            crate::register_normal_table(
+            crate::register_table(
                 &self.session_context,
-                &normal_table_name,
                 delta_table,
+                table_metadata,
                 data_sink.clone(),
             )
             .await?;
         }
 
-        // Register time series tables.
-        for metadata in self.time_series_table_metadata().await? {
-            let delta_table = self.delta_table(&metadata.name).await?;
-
-            crate::register_time_series_table(
-                &self.session_context,
-                delta_table,
-                metadata,
-                data_sink.clone(),
-            )?;
-        }
-
         Ok(())
     }
 
-    /// Create a Delta Lake table for a normal table with `table_name` and `schema` and save the
-    /// table metadata to the `normal_table_metadata` table. If the table already exists or
-    /// the metadata could not be saved, return [`ModelarDbStorageError`], otherwise return
-    /// the created [`DeltaTable`].
-    pub async fn create_normal_table(
-        &self,
-        table_name: &str,
-        schema: &Schema,
-    ) -> Result<DeltaTable> {
+    /// Create a Delta Lake table for the table with `table_metadata` and save the metadata to the
+    /// `table_metadata` and `column_metadata` tables. If the table already exists or the metadata
+    /// could not be saved, return [`ModelarDbStorageError`], otherwise return the created
+    /// [`DeltaTable`].
+    pub async fn create_table(&self, table_metadata: &TableMetadata) -> Result<DeltaTable> {
         let delta_table = self
             .create_delta_lake_table(
-                table_name,
-                schema,
+                &table_metadata.name,
+                &table_metadata.stored_schema,
                 &[],
-                self.location_of_table(table_name),
+                self.location_of_table(&table_metadata.name),
                 SaveMode::ErrorIfExists,
             )
             .await?;
 
-        self.save_normal_table_metadata(table_name).await?;
+        self.save_table_metadata(table_metadata).await?;
 
         Ok(delta_table)
-    }
-
-    /// Save the created normal table to the Delta Lake. This consists of adding a row to the
-    /// `normal_table_metadata` table with the `name` of the table. If the normal table metadata was
-    /// saved, return [`Ok`], otherwise return [`ModelarDbStorageError`].
-    async fn save_normal_table_metadata(&self, name: &str) -> Result<()> {
-        self.write_columns_to_metadata_table(
-            "normal_table_metadata",
-            vec![Arc::new(StringViewArray::from(vec![name]))],
-        )
-        .await?;
-
-        Ok(())
-    }
-
-    /// Create a Delta Lake table for a time series table with `time_series_table_metadata` and
-    /// save the table metadata to the `time_series_table_metadata` table. If the table already
-    /// exists or the metadata could not be saved, return [`ModelarDbStorageError`], otherwise
-    /// return the created [`DeltaTable`].
-    pub async fn create_time_series_table(
-        &self,
-        time_series_table_metadata: &TimeSeriesTableMetadata,
-    ) -> Result<DeltaTable> {
-        // Compressed segments have the partition columns, i.e., the field column and the tag
-        // columns, after the fixed compressed schema. The segments are partitioned by their field
-        // column and tags to only read the required fields and minimize overlapping timestamps.
-        let partition_columns: Vec<String> = time_series_table_metadata
-            .compressed_schema
-            .fields()
-            .iter()
-            .skip(COMPRESSED_SCHEMA.0.fields().len())
-            .map(|field| field.name().to_owned())
-            .collect();
-
-        let delta_table = self
-            .create_delta_lake_table(
-                &time_series_table_metadata.name,
-                &time_series_table_metadata.compressed_schema,
-                &partition_columns,
-                self.location_of_table(&time_series_table_metadata.name),
-                SaveMode::ErrorIfExists,
-            )
-            .await?;
-
-        self.save_time_series_table_metadata(time_series_table_metadata)
-            .await?;
-
-        Ok(delta_table)
-    }
-
-    /// Save the created time series table to the Delta Lake. This includes adding a row to the
-    /// `time_series_table_metadata` table and adding a row to the `time_series_table_field_columns`
-    /// table for each field column.
-    async fn save_time_series_table_metadata(
-        &self,
-        time_series_table_metadata: &TimeSeriesTableMetadata,
-    ) -> Result<()> {
-        // Convert the query schema to bytes, so it can be saved in the Delta Lake.
-        let query_schema_bytes =
-            try_convert_schema_to_bytes(&time_series_table_metadata.query_schema)?;
-
-        // Add a new row in the time_series_table_metadata table to persist the time series table.
-        self.write_columns_to_metadata_table(
-            "time_series_table_metadata",
-            vec![
-                Arc::new(StringViewArray::from(vec![
-                    time_series_table_metadata.name.clone(),
-                ])),
-                Arc::new(BinaryViewArray::from_iter_values(vec![&query_schema_bytes])),
-            ],
-        )
-        .await?;
-
-        // Add a row for each field column to the time_series_table_field_columns table.
-        for (query_schema_index, field) in time_series_table_metadata
-            .query_schema
-            .fields()
-            .iter()
-            .enumerate()
-        {
-            if field.data_type() == &ArrowValue::DATA_TYPE {
-                // Convert the generated column expression to bytes.
-                let generated_column_expr_array = match time_series_table_metadata
-                    .generated_columns
-                    .get(query_schema_index)
-                {
-                    Some(Some(generated_column)) => {
-                        let bytes = generated_column.expr.to_bytes()?;
-                        BinaryViewArray::from(vec![bytes.as_ref()])
-                    }
-                    _ => BinaryViewArray::from(vec![None]),
-                };
-
-                // error_bounds matches schema and not query_schema to simplify looking up the error
-                // bound during ingestion as it occurs far more often than creation of time series tables.
-                let (error_bound_value, error_bound_is_relative) = if let Ok(schema_index) =
-                    time_series_table_metadata.schema.index_of(field.name())
-                {
-                    match time_series_table_metadata.error_bounds[schema_index] {
-                        ErrorBound::Absolute(value) => (value, false),
-                        ErrorBound::Relative(value) => (value, true),
-                        ErrorBound::Lossless => (0.0, false),
-                    }
-                } else {
-                    (0.0, false)
-                };
-
-                // query_schema_index is simply cast as a time series table contains at most 32767 columns.
-                self.write_columns_to_metadata_table(
-                    "time_series_table_field_columns",
-                    vec![
-                        Arc::new(StringViewArray::from(vec![
-                            time_series_table_metadata.name.clone(),
-                        ])),
-                        Arc::new(StringViewArray::from(vec![field.name().clone()])),
-                        Arc::new(Int16Array::from(vec![query_schema_index as i16])),
-                        Arc::new(Float32Array::from(vec![error_bound_value])),
-                        Arc::new(BooleanArray::from(vec![error_bound_is_relative])),
-                        // BinaryViewArray is build directly as it does not have from_opt_vec().
-                        Arc::new(generated_column_expr_array),
-                    ],
-                )
-                .await?;
-            }
-        }
-
-        Ok(())
     }
 
     /// Create a Delta Lake table with `table_name`, `schema`, and `partition_columns` if it does
@@ -566,12 +414,15 @@ impl DataFolder {
             columns.push(struct_field);
         }
 
+        // WriteSerializable allows blind appends to commit alongside commits that rewrite or remove
+        // files, e.g., when OPTIMIZE or a transfer runs while data is being written to the table.
         let delta_table = CreateBuilder::new()
             .with_storage_options(self.storage_options.clone())
             .with_table_name(table_name)
             .with_location(location.clone())
             .with_columns(columns)
             .with_partition_columns(partition_columns)
+            .with_configuration_property(TableProperty::IsolationLevel, Some("WriteSerializable"))
             .with_save_mode(save_mode)
             .await?;
 
@@ -579,6 +430,79 @@ impl DataFolder {
         self.delta_table_cache.insert(location, delta_table.clone());
 
         Ok(delta_table)
+    }
+
+    /// Save the metadata of the created table to the Delta Lake. This includes adding a row to the
+    /// `table_metadata` table and adding a row to the `column_metadata` table for each column that
+    /// has an error bound or is generated. If the metadata was saved, return [`Ok`], otherwise
+    /// return [`ModelarDbStorageError`].
+    async fn save_table_metadata(&self, table_metadata: &TableMetadata) -> Result<()> {
+        // Convert the query schema to bytes, so it can be saved in the Delta Lake.
+        let query_schema_bytes = try_convert_schema_to_bytes(&table_metadata.query_schema)?;
+
+        self.write_columns_to_metadata_table(
+            "table_metadata",
+            vec![
+                Arc::new(StringViewArray::from(vec![table_metadata.name.clone()])),
+                Arc::new(BinaryViewArray::from_iter_values(vec![&query_schema_bytes])),
+            ],
+        )
+        .await?;
+
+        // Only columns with an error bound or a generated column expression are saved, so all of
+        // their rows are collected and written in a single commit.
+        let mut column_names = vec![];
+        let mut column_indices = vec![];
+        let mut error_bound_values = vec![];
+        let mut error_bound_is_relatives = vec![];
+        let mut generated_column_exprs = vec![];
+
+        for (column_index, (field, column_metadata)) in table_metadata
+            .query_schema
+            .fields()
+            .iter()
+            .zip(&table_metadata.column_metadata)
+            .enumerate()
+        {
+            let (error_bound_value, error_bound_is_relative, generated_column_expr) =
+                match column_metadata {
+                    ColumnMetadata::Stored(ErrorBound::Absolute(value)) => {
+                        (Some(*value), Some(false), None)
+                    }
+                    ColumnMetadata::Stored(ErrorBound::Relative(percentage)) => {
+                        (Some(*percentage), Some(true), None)
+                    }
+                    ColumnMetadata::Stored(ErrorBound::Lossless) => continue,
+                    ColumnMetadata::Generated(generated_column) => {
+                        (None, None, Some(generated_column.expr.to_bytes()?.to_vec()))
+                    }
+                };
+
+            column_names.push(field.name().as_str());
+            column_indices.push(column_index as i32);
+            error_bound_values.push(error_bound_value);
+            error_bound_is_relatives.push(error_bound_is_relative);
+            generated_column_exprs.push(generated_column_expr);
+        }
+
+        if !column_names.is_empty() {
+            let table_names = vec![table_metadata.name.as_str(); column_names.len()];
+
+            self.write_columns_to_metadata_table(
+                "column_metadata",
+                vec![
+                    Arc::new(StringViewArray::from(table_names)),
+                    Arc::new(StringViewArray::from(column_names)),
+                    Arc::new(Int32Array::from(column_indices)),
+                    Arc::new(Float32Array::from(error_bound_values)),
+                    Arc::new(BooleanArray::from(error_bound_is_relatives)),
+                    Arc::new(BinaryViewArray::from_iter(generated_column_exprs)),
+                ],
+            )
+            .await?;
+        }
+
+        Ok(())
     }
 
     /// Drop the Delta Lake table with `table_name` from the Delta Lake by deleting the table
@@ -597,35 +521,22 @@ impl DataFolder {
         Ok(deleted_paths)
     }
 
-    /// Depending on the type of the table with `table_name`, delete either the normal table metadata
-    /// or the time series table metadata from the Delta Lake. If the table does not exist or the
-    /// metadata could not be deleted, [`ModelarDbStorageError`] is returned.
+    /// Delete the metadata of the table with `table_name` from the `table_metadata` and
+    /// `column_metadata` tables. If the table does not exist or the metadata could not be deleted,
+    /// [`ModelarDbStorageError`] is returned.
     async fn delete_table_metadata(&self, table_name: &str) -> Result<()> {
-        if self.is_normal_table(table_name).await? {
-            let delta_table = self.metadata_delta_table("normal_table_metadata").await?;
-
-            delta_table
-                .delete()
-                .with_predicate(col("table_name").eq(lit(table_name)))
-                .await?;
-        } else if self.is_time_series_table(table_name).await? {
-            // Delete the table metadata from the time_series_table_metadata table.
-            self.metadata_delta_table("time_series_table_metadata")
-                .await?
-                .delete()
-                .with_predicate(col("table_name").eq(lit(table_name)))
-                .await?;
-
-            // Delete the column metadata from the time_series_table_field_columns table.
-            self.metadata_delta_table("time_series_table_field_columns")
-                .await?
-                .delete()
-                .with_predicate(col("table_name").eq(lit(table_name)))
-                .await?;
-        } else {
+        if !self.table_exists(table_name).await? {
             return Err(ModelarDbStorageError::InvalidArgument(format!(
                 "Table with name '{table_name}' does not exist."
             )));
+        }
+
+        for metadata_table_name in ["table_metadata", "column_metadata"] {
+            self.metadata_delta_table(metadata_table_name)
+                .await?
+                .delete()
+                .with_predicate(col("table_name").eq(lit(table_name)))
+                .await?;
         }
 
         Ok(())
@@ -715,11 +626,7 @@ impl DataFolder {
         })?;
 
         let schema = delta_table.snapshot()?.snapshot().arrow_schema();
-        let writer_properties = if is_time_series_delta_table(&delta_table)? {
-            writer_properties_for_time_series_table()?
-        } else {
-            writer_properties_for_metadata_and_normal_tables(&schema)?
-        };
+        let writer_properties = modelardb_compression::writer_properties(&schema);
 
         delta_table
             .optimize()
@@ -730,19 +637,91 @@ impl DataFolder {
         Ok(())
     }
 
-    /// Return the size in bytes of each Apache Parquet file that makes up the Delta Lake table with
-    /// `table_name`. If the table does not exist or the size of a file could not be read, a
-    /// [`ModelarDbStorageError`] is returned.
-    pub async fn table_file_sizes(&self, table_name: &str) -> Result<Vec<u64>> {
+    /// Return the version of the Delta Lake table with `table_name` and the size in bytes of each
+    /// Apache Parquet file that makes up the table in that version. The sizes are read from the
+    /// Delta log, so the files themselves are not accessed. If the table does not exist or its log
+    /// could not be read, a [`ModelarDbStorageError`] is returned.
+    pub async fn table_version_and_file_sizes(
+        &self,
+        table_name: &str,
+    ) -> Result<(Option<u64>, Vec<u64>)> {
         let delta_table = self.delta_table(table_name).await?;
-        let object_store = delta_table.object_store();
 
-        let mut file_sizes_in_bytes = Vec::new();
-        for file_path in delta_table.get_files_by_partitions(&[]).await? {
-            file_sizes_in_bytes.push(object_store.head(&file_path).await?.size);
+        let file_sizes = delta_table
+            .snapshot()?
+            .log_data()
+            .iter()
+            .map(|file| file.size() as u64)
+            .collect();
+
+        Ok((delta_table.version(), file_sizes))
+    }
+
+    /// Return the rows in the Delta Lake table with `table_name` and the paths of the files that
+    /// contain them. Both are read from the same version of the table, so the files can be passed
+    /// to [`Self::remove_files()`] to remove exactly the rows that were read. If the table does not
+    /// exist or could not be read, a [`ModelarDbStorageError`] is returned.
+    pub async fn read_record_batches_and_file_paths(
+        &self,
+        table_name: &str,
+    ) -> Result<(Vec<RecordBatch>, Vec<String>)> {
+        let delta_table = self.delta_table(table_name).await?;
+
+        let file_paths: Vec<String> = delta_table
+            .snapshot()?
+            .log_data()
+            .iter()
+            .map(|file| file.path().to_string())
+            .collect();
+
+        // An empty table is not scanned since there are no rows to read.
+        if file_paths.is_empty() {
+            return Ok((vec![], file_paths));
         }
 
-        Ok(file_sizes_in_bytes)
+        let (_delta_table, stream) = delta_table.scan_table().await?;
+        let record_batches = stream.try_collect().await?;
+
+        Ok((record_batches, file_paths))
+    }
+
+    /// Remove the files with `file_paths` from the Delta Lake table with `table_name` in a single
+    /// commit, e.g., after their rows have been transferred to another data folder. Files added to
+    /// the table later are not affected. The files are only marked as removed and are not deleted
+    /// from disk until the table is vacuumed. If a file is no longer in the table or the commit
+    /// conflicts with another commit that removed files, nothing is removed and a
+    /// [`ModelarDbStorageError`] is returned, since removing the remaining files could duplicate or
+    /// lose rows.
+    pub async fn remove_files(&self, table_name: &str, file_paths: &[String]) -> Result<()> {
+        let delta_table = self.delta_table(table_name).await?;
+        let snapshot = delta_table.snapshot()?;
+
+        let file_paths: HashSet<&str> = file_paths.iter().map(String::as_str).collect();
+        let actions: Vec<Action> = snapshot
+            .log_data()
+            .iter()
+            .filter(|file| file_paths.contains(file.path().as_ref()))
+            .map(|file| Action::Remove(file.remove_action(true)))
+            .collect();
+
+        if actions.len() != file_paths.len() {
+            return Err(ModelarDbStorageError::InvalidState(format!(
+                "Some of the files to remove are no longer in the table '{table_name}'."
+            )));
+        }
+
+        // Concurrent blind appends do not conflict with the remove, so CommitBuilder retries the
+        // commit after them.
+        CommitBuilder::default()
+            .with_actions(actions)
+            .build(
+                Some(snapshot),
+                delta_table.log_store(),
+                DeltaOperation::Delete { predicate: None },
+            )
+            .await?;
+
+        Ok(())
     }
 
     /// Return a [`DeltaTableWriter`] for writing to the table with `table_name` in the Delta Lake,
@@ -750,48 +729,26 @@ impl DataFolder {
     /// the table does not exist.
     pub async fn table_writer(&self, table_name: &str) -> Result<DeltaTableWriter> {
         let delta_table = self.delta_table(table_name).await?;
-
-        if is_time_series_delta_table(&delta_table)? {
-            DeltaTableWriter::try_new_for_time_series_table(delta_table).await
-        } else {
-            DeltaTableWriter::try_new_for_normal_table(delta_table).await
-        }
+        DeltaTableWriter::try_new(delta_table).await
     }
 
-    /// Write `record_batches` to the table with `table_name` in the Delta Lake. The correct
-    /// writer is selected automatically based on the table type. Returns an updated [`DeltaTable`]
-    /// if the file was written successfully, otherwise returns [`ModelarDbStorageError`].
+    /// Write `record_batches` to the table with `table_name` in the Delta Lake and commit them as a
+    /// single blind append. `batch_ids` are the ids of the WAL batches that `record_batches`
+    /// contain and are included in the commit metadata, so the WAL can delete them. If the data was
+    /// not written to the WAL, `batch_ids` is empty. Returns the updated [`DeltaTable`] if the
+    /// record batches were written and committed, otherwise returns [`ModelarDbStorageError`].
     pub async fn write_record_batches(
         &self,
         table_name: &str,
-        record_batches: Vec<RecordBatch>,
-    ) -> Result<DeltaTable> {
-        let delta_table_writer = self.table_writer(table_name).await?;
-
-        delta_table_writer
-            .write_all_and_commit(&record_batches)
-            .await
-    }
-
-    /// Write `record_batches` to the table with `table_name` in the Delta Lake. The correct
-    /// writer is selected automatically based on the table type. The `batch_ids` from the WAL are
-    /// included in the commit metadata, so the uncompressed batches that correspond to
-    /// `record_batches` can be deleted from the WAL. If the uncompressed batches were not written
-    /// to the WAL, use [`Self::write_record_batches`] instead. Returns an updated [`DeltaTable`]
-    /// if the file was written successfully, otherwise returns [`ModelarDbStorageError`].
-    pub async fn write_record_batches_with_batch_ids(
-        &self,
-        table_name: &str,
-        record_batches: Vec<RecordBatch>,
+        record_batches: &[RecordBatch],
         batch_ids: HashSet<u64>,
     ) -> Result<DeltaTable> {
-        let delta_table_writer = self
-            .table_writer(table_name)
-            .await?
-            .with_batch_ids(batch_ids);
+        let delta_table = self.delta_table(table_name).await?;
 
-        delta_table_writer
-            .write_all_and_commit(&record_batches)
+        DeltaTableWriter::try_new(delta_table)
+            .await?
+            .with_batch_ids(batch_ids)
+            .write_all_and_commit(record_batches)
             .await
     }
 
@@ -805,7 +762,7 @@ impl DataFolder {
         let delta_table = self.metadata_delta_table(table_name).await?;
         let schema = delta_table.table_provider().await?.schema();
         let record_batch = RecordBatch::try_new(schema, columns)?;
-        let delta_table_writer = DeltaTableWriter::try_new_for_normal_table(delta_table).await?;
+        let delta_table_writer = DeltaTableWriter::try_new(delta_table).await?;
 
         delta_table_writer
             .write_all_and_commit(&[record_batch])
@@ -876,83 +833,25 @@ impl DataFolder {
         }
     }
 
-    /// Return `true` if the table with `table_name` is a normal table, otherwise return `false`.
-    pub async fn is_normal_table(&self, table_name: &str) -> Result<bool> {
-        match self.delta_table(table_name).await {
-            Ok(delta_table) => Ok(!is_time_series_delta_table(&delta_table)?),
-            Err(ModelarDbStorageError::InvalidArgument(_)) => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Return `true` if the table with `table_name` is a time series table, otherwise return `false`.
-    pub async fn is_time_series_table(&self, table_name: &str) -> Result<bool> {
-        match self.delta_table(table_name).await {
-            Ok(delta_table) => is_time_series_delta_table(&delta_table),
-            Err(ModelarDbStorageError::InvalidArgument(_)) => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
     /// Return the name of each table currently in the Delta Lake. If the table names cannot be
     /// retrieved, [`ModelarDbStorageError`] is returned.
     pub async fn table_names(&self) -> Result<Vec<String>> {
-        let normal_table_names = self.normal_table_names().await?;
-        let time_series_table_names = self.time_series_table_names().await?;
-
-        let mut table_names = normal_table_names;
-        table_names.extend(time_series_table_names);
-
-        Ok(table_names)
-    }
-
-    /// Return the name of each normal table currently in the Delta Lake. Note that this does not
-    /// include time series tables. If the normal table names cannot be retrieved,
-    /// [`ModelarDbStorageError`] is returned.
-    pub async fn normal_table_names(&self) -> Result<Vec<String>> {
-        self.table_names_of_type(TableType::NormalTable).await
-    }
-
-    /// Return the name of each time series table currently in the Delta Lake. Note that this does
-    /// not include normal tables. If the time series table names cannot be retrieved,
-    /// [`ModelarDbStorageError`] is returned.
-    pub async fn time_series_table_names(&self) -> Result<Vec<String>> {
-        self.table_names_of_type(TableType::TimeSeriesTable).await
-    }
-
-    /// Return the name of tables of `table_type`. Returns [`ModelarDbStorageError`] if the table
-    /// names cannot be retrieved.
-    async fn table_names_of_type(&self, table_type: TableType) -> Result<Vec<String>> {
-        let table_type = match table_type {
-            TableType::NormalTable => "normal_table",
-            TableType::TimeSeriesTable => "time_series_table",
-        };
-
-        let sql = format!("SELECT table_name FROM metadata.{table_type}_metadata");
-        let batch = sql_and_concat(&self.session_context, &sql).await?;
+        let sql = "SELECT table_name FROM metadata.table_metadata";
+        let batch = sql_and_concat(&self.session_context, sql).await?;
 
         let table_names = modelardb_types::array!(batch, 0, StringViewArray);
         Ok(table_names.iter().flatten().map(str::to_owned).collect())
     }
 
-    /// Return the schema of the table with the name in `table_name` if it is a normal table. If the
-    /// table does not exist or the table is not a normal table, return [`None`].
-    pub async fn normal_table_schema(&self, table_name: &str) -> Option<Arc<Schema>> {
-        if self
-            .is_normal_table(table_name)
-            .await
-            .is_ok_and(|is_normal_table| is_normal_table)
-        {
-            let schema = self
-                .table_provider(table_name)
-                .await
-                .expect("Delta Lake table should exist if the metadata is in the Delta Lake.")
-                .schema();
+    /// Return `true` if a table with `table_name` exists in the Delta Lake, otherwise return
+    /// `false`. If the metadata cannot be read, [`ModelarDbStorageError`] is returned.
+    pub async fn table_exists(&self, table_name: &str) -> Result<bool> {
+        let sql = format!(
+            "SELECT table_name FROM metadata.table_metadata WHERE table_name = '{table_name}'"
+        );
+        let batch = sql_and_concat(&self.session_context, &sql).await?;
 
-            Some(schema)
-        } else {
-            None
-        }
+        Ok(batch.num_rows() > 0)
     }
 
     /// Return the location of the metadata table with `table_name`.
@@ -965,183 +864,126 @@ impl DataFolder {
         format!("{}/{TABLE_FOLDER}/{table_name}", self.location)
     }
 
-    /// Return the [`TimeSeriesTableMetadata`] of each time series table currently in the metadata
-    /// Delta Lake. If the [`TimeSeriesTableMetadata`] cannot be retrieved,
-    /// [`ModelarDbStorageError`] is returned.
-    pub async fn time_series_table_metadata(&self) -> Result<Vec<Arc<TimeSeriesTableMetadata>>> {
-        let sql = "SELECT table_name, query_schema FROM metadata.time_series_table_metadata";
+    /// Return the [`TableMetadata`] of each table currently in the Delta Lake. If the
+    /// [`TableMetadata`] cannot be retrieved, [`ModelarDbStorageError`] is returned.
+    pub async fn table_metadata(&self) -> Result<Vec<Arc<TableMetadata>>> {
+        let sql = "SELECT table_name, query_schema FROM metadata.table_metadata";
         let batch = sql_and_concat(&self.session_context, sql).await?;
 
-        let mut time_series_table_metadata: Vec<Arc<TimeSeriesTableMetadata>> = vec![];
         let table_name_array = modelardb_types::array!(batch, 0, StringViewArray);
         let query_schema_bytes_array = modelardb_types::array!(batch, 1, BinaryViewArray);
 
+        let mut table_metadata = Vec::with_capacity(batch.num_rows());
         for row_index in 0..batch.num_rows() {
-            let table_name = table_name_array.value(row_index);
-            let query_schema_bytes = query_schema_bytes_array.value(row_index);
-
             let metadata = self
-                .time_series_table_metadata_row_to_time_series_table_metadata(
-                    table_name,
-                    query_schema_bytes,
+                .table_metadata_row_to_table_metadata(
+                    table_name_array.value(row_index),
+                    query_schema_bytes_array.value(row_index),
                 )
                 .await?;
 
-            time_series_table_metadata.push(Arc::new(metadata))
+            table_metadata.push(Arc::new(metadata));
         }
 
-        Ok(time_series_table_metadata)
+        Ok(table_metadata)
     }
 
-    /// Return the [`TimeSeriesTableMetadata`] for the time series table with `table_name` in the
-    /// Delta Lake. If the [`TimeSeriesTableMetadata`] cannot be retrieved,
-    /// [`ModelarDbStorageError`] is returned.
-    pub async fn time_series_table_metadata_for_time_series_table(
-        &self,
-        table_name: &str,
-    ) -> Result<TimeSeriesTableMetadata> {
+    /// Return the [`TableMetadata`] for the table with `table_name` in the Delta Lake. If the table
+    /// does not exist or the [`TableMetadata`] cannot be retrieved, [`ModelarDbStorageError`] is
+    /// returned.
+    pub async fn table_metadata_for_table(&self, table_name: &str) -> Result<TableMetadata> {
         let sql = format!(
-            "SELECT table_name, query_schema FROM metadata.time_series_table_metadata WHERE table_name = '{table_name}'"
+            "SELECT table_name, query_schema FROM metadata.table_metadata WHERE table_name = '{table_name}'"
         );
         let batch = sql_and_concat(&self.session_context, &sql).await?;
 
         if batch.num_rows() == 0 {
             return Err(ModelarDbStorageError::InvalidArgument(format!(
-                "No metadata for time series table named '{table_name}'."
+                "No metadata for table named '{table_name}'."
             )));
         }
 
         let table_name_array = modelardb_types::array!(batch, 0, StringViewArray);
         let query_schema_bytes_array = modelardb_types::array!(batch, 1, BinaryViewArray);
 
-        let table_name = table_name_array.value(0);
-        let query_schema_bytes = query_schema_bytes_array.value(0);
-
-        self.time_series_table_metadata_row_to_time_series_table_metadata(
-            table_name,
-            query_schema_bytes,
+        self.table_metadata_row_to_table_metadata(
+            table_name_array.value(0),
+            query_schema_bytes_array.value(0),
         )
         .await
     }
 
-    /// Return [`TimeSeriesTableMetadata`] for the time series table with `table_name` if it exists,
-    /// is registered with Apache DataFusion, and is a time series table.
-    pub async fn time_series_table_metadata_for_registered_time_series_table(
-        &self,
-        table_name: &str,
-    ) -> Option<Arc<TimeSeriesTableMetadata>> {
-        let table_provider = self.session_context.table_provider(table_name).await.ok()?;
-        crate::maybe_table_provider_to_time_series_table_metadata(table_provider)
-    }
-
-    /// Convert a row from the table "time_series_table_metadata" to an instance of
-    /// [`TimeSeriesTableMetadata`]. Returns [`ModelarDbStorageError`] if a time_series table with
-    /// `table_name` does not exist or the bytes in `query_schema_bytes` are not a valid schema.
-    async fn time_series_table_metadata_row_to_time_series_table_metadata(
+    /// Convert a row from the `table_metadata` table to an instance of [`TableMetadata`]. Returns
+    /// [`ModelarDbStorageError`] if the bytes in `query_schema_bytes` are not a valid schema or the
+    /// column metadata cannot be retrieved.
+    async fn table_metadata_row_to_table_metadata(
         &self,
         table_name: &str,
         query_schema_bytes: &[u8],
-    ) -> Result<TimeSeriesTableMetadata> {
-        let query_schema = try_convert_bytes_to_schema(query_schema_bytes.into())?;
+    ) -> Result<TableMetadata> {
+        let query_schema = Arc::new(try_convert_bytes_to_schema(query_schema_bytes.into())?);
+        let column_metadata = self.column_metadata(table_name, &query_schema).await?;
 
-        let error_bounds = self
-            .error_bounds(table_name, query_schema.fields().len())
-            .await?;
-
-        let df_query_schema = query_schema.clone().to_dfschema()?;
-        let generated_columns = self.generated_columns(table_name, &df_query_schema).await?;
-
-        TimeSeriesTableMetadata::try_new(
-            table_name.to_owned(),
-            Arc::new(query_schema),
-            error_bounds,
-            generated_columns,
-        )
-        .map_err(|error| error.into())
+        TableMetadata::try_new(table_name.to_owned(), query_schema, column_metadata)
+            .map_err(|error| error.into())
     }
 
-    /// Return the error bounds for the columns in the time series table with `table_name`. If a
-    /// time series table with `table_name` does not exist, [`ModelarDbStorageError`] is returned.
-    async fn error_bounds(
+    /// Return the [`ColumnMetadata`] of each column in `query_schema` for the table with
+    /// `table_name`. Columns without a row in the `column_metadata` table are stored losslessly. If
+    /// the column metadata cannot be retrieved, [`ModelarDbStorageError`] is returned.
+    async fn column_metadata(
         &self,
         table_name: &str,
-        query_schema_columns: usize,
-    ) -> Result<Vec<ErrorBound>> {
+        query_schema: &Arc<Schema>,
+    ) -> Result<Vec<ColumnMetadata>> {
         let sql = format!(
-            "SELECT column_index, error_bound_value, error_bound_is_relative
-             FROM metadata.time_series_table_field_columns
-             WHERE table_name = '{table_name}'
-             ORDER BY column_index"
+            "SELECT column_index, error_bound_value, error_bound_is_relative, generated_column_expr
+             FROM metadata.column_metadata
+             WHERE table_name = '{table_name}'"
         );
         let batch = sql_and_concat(&self.session_context, &sql).await?;
 
-        let mut column_to_error_bound = vec![ErrorBound::Lossless; query_schema_columns];
+        let mut column_metadata =
+            vec![ColumnMetadata::Stored(ErrorBound::Lossless); query_schema.fields().len()];
 
-        let column_index_array = modelardb_types::array!(batch, 0, Int16Array);
+        let column_index_array = modelardb_types::array!(batch, 0, Int32Array);
         let error_bound_value_array = modelardb_types::array!(batch, 1, Float32Array);
         let error_bound_is_relative_array = modelardb_types::array!(batch, 2, BooleanArray);
+        let generated_column_expr_array = modelardb_types::array!(batch, 3, BinaryViewArray);
+
+        let df_query_schema = query_schema.clone().to_dfschema()?;
 
         for row_index in 0..batch.num_rows() {
-            let error_bound_index = column_index_array.value(row_index);
-            let error_bound_value = error_bound_value_array.value(row_index);
-            let error_bound_is_relative = error_bound_is_relative_array.value(row_index);
+            let column_index = column_index_array.value(row_index) as usize;
 
-            if error_bound_value != 0.0 {
-                let error_bound = if error_bound_is_relative {
-                    ErrorBound::try_new_relative(error_bound_value)
+            column_metadata[column_index] = if generated_column_expr_array.is_valid(row_index) {
+                let expr = Expr::from_bytes(generated_column_expr_array.value(row_index))?;
+                let generated_column = GeneratedColumn::try_from_expr(expr, &df_query_schema)?;
+                ColumnMetadata::Generated(generated_column)
+            } else {
+                let error_bound_value = error_bound_value_array.value(row_index);
+
+                if error_bound_is_relative_array.value(row_index) {
+                    ColumnMetadata::Stored(ErrorBound::try_new_relative(error_bound_value)?)
                 } else {
-                    ErrorBound::try_new_absolute(error_bound_value)
-                }?;
-
-                column_to_error_bound[error_bound_index as usize] = error_bound;
-            }
+                    ColumnMetadata::Stored(ErrorBound::try_new_absolute(error_bound_value)?)
+                }
+            };
         }
 
-        Ok(column_to_error_bound)
+        Ok(column_metadata)
     }
 
-    /// Return the generated columns for the time series table with `table_name` and `df_schema`. If
-    /// a time series table with `table_name` does not exist, [`ModelarDbStorageError`] is returned.
-    async fn generated_columns(
+    /// Return the [`TableMetadata`] of the table with `table_name` if it is registered with the
+    /// [`SessionContext`] of `self`, otherwise return [`None`]. Unlike
+    /// [`Self::table_metadata_for_table`], the metadata tables are not read.
+    pub async fn table_metadata_for_registered_table(
         &self,
         table_name: &str,
-        df_schema: &DFSchema,
-    ) -> Result<Vec<Option<GeneratedColumn>>> {
-        let sql = format!(
-            "SELECT column_index, generated_column_expr
-             FROM metadata.time_series_table_field_columns
-             WHERE table_name = '{table_name}'
-             ORDER BY column_index"
-        );
-        let batch = sql_and_concat(&self.session_context, &sql).await?;
-
-        let mut generated_columns = vec![None; df_schema.fields().len()];
-
-        let column_index_array = modelardb_types::array!(batch, 0, Int16Array);
-        let generated_column_expr_array = modelardb_types::array!(batch, 1, BinaryViewArray);
-
-        for row_index in 0..batch.num_rows() {
-            let generated_column_index = column_index_array.value(row_index);
-            let expr_bytes = generated_column_expr_array.value(row_index);
-
-            // If generated_column_expr is null, it is saved as empty bytes in the column values.
-            if !expr_bytes.is_empty() {
-                let expr = Expr::from_bytes(expr_bytes)?;
-                let generated_column = GeneratedColumn::try_from_expr(expr, df_schema)?;
-
-                generated_columns[generated_column_index as usize] = Some(generated_column);
-            }
-        }
-
-        Ok(generated_columns)
+    ) -> Option<Arc<TableMetadata>> {
+        let table_provider = self.session_context.table_provider(table_name).await.ok()?;
+        crate::maybe_table_provider_to_table_metadata(table_provider)
     }
-}
-
-/// Return `true` if `delta_table` is a time series table based on its partition columns.
-/// Normal tables and metadata tables do not have partition columns.
-fn is_time_series_delta_table(delta_table: &DeltaTable) -> Result<bool> {
-    let partition_columns = delta_table.snapshot()?.metadata().partition_columns();
-    Ok(partition_columns.contains(&FIELD_COLUMN.to_owned()))
 }
 
 #[cfg(test)]
@@ -1149,14 +991,13 @@ mod tests {
     use super::*;
 
     use arrow::compute;
-    use arrow::datatypes::{ArrowPrimitiveType, Field};
-    use datafusion::arrow::datatypes::DataType;
-    use datafusion::common::ScalarValue::Int64;
-    use datafusion::logical_expr::Expr::Literal;
-    use modelardb_test::table as test_table;
-    use modelardb_test::table::{NoOpDataSink, TIME_SERIES_TABLE_NAME};
+    use arrow::datatypes::ArrowPrimitiveType;
+    use modelardb_test::table::{self, NoOpDataSink, TABLE_NAME};
     use modelardb_types::types::ArrowTimestamp;
-    use tempfile::TempDir;
+
+    use crate::test::{
+        ROW_COUNT, create_data_folder_with_table, file_paths, row_count, write_record_batch,
+    };
 
     // Tests for DataFolder.
     #[tokio::test]
@@ -1202,14 +1043,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_create_metadata_data_folder_tables() {
+    async fn test_create_metadata_tables() {
         let temp_dir = tempfile::tempdir().unwrap();
         let data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
 
         assert!(
             data_folder
                 .session_context
-                .sql("SELECT table_name FROM metadata.normal_table_metadata")
+                .sql("SELECT table_name, query_schema FROM metadata.table_metadata")
                 .await
                 .is_ok()
         );
@@ -1217,139 +1058,112 @@ mod tests {
         assert!(
             data_folder
                 .session_context
-                .sql("SELECT table_name, query_schema FROM metadata.time_series_table_metadata")
+                .sql(
+                    "SELECT table_name, column_name, column_index, error_bound_value, \
+                     error_bound_is_relative, generated_column_expr FROM metadata.column_metadata"
+                )
                 .await
                 .is_ok()
         );
-
-        assert!(data_folder
-            .session_context
-            .sql("SELECT table_name, column_name, column_index, error_bound_value, error_bound_is_relative, \
-                  generated_column_expr FROM metadata.time_series_table_field_columns")
-            .await
-            .is_ok());
     }
 
     #[tokio::test]
     async fn test_register_tables() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
-
-        data_folder
-            .create_time_series_table(&test_table::time_series_table_metadata())
-            .await
-            .unwrap();
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
         data_folder
             .register_tables(Arc::new(NoOpDataSink {}))
             .await
             .unwrap();
 
-        // Verify the tables are queryable through the session context.
+        // Verify the table is queryable through the session context.
         assert!(
             data_folder
                 .session_context
-                .table_provider("normal_table_1")
-                .await
-                .is_ok()
-        );
-        assert!(
-            data_folder
-                .session_context
-                .table_provider(TIME_SERIES_TABLE_NAME)
+                .table_provider(TABLE_NAME)
                 .await
                 .is_ok()
         );
     }
 
     #[tokio::test]
-    async fn test_create_normal_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
+    async fn test_create_table() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
-        assert!(data_folder.delta_table("normal_table_1").await.is_ok());
+        assert!(data_folder.delta_table(TABLE_NAME).await.is_ok());
 
-        // Retrieve the normal table metadata from the Delta Lake.
-        let sql = "SELECT table_name FROM metadata.normal_table_metadata ORDER BY table_name";
+        // Check that a row has been added to the table_metadata table.
+        let sql = "SELECT table_name, query_schema FROM metadata.table_metadata";
         let batch = sql_and_concat(&data_folder.session_context, sql)
             .await
             .unwrap();
 
-        assert_eq!(
-            **batch.column(0),
-            StringViewArray::from(vec!["normal_table_1", "normal_table_2"])
-        );
-    }
-
-    #[tokio::test]
-    async fn test_create_existing_normal_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
-
-        let result = data_folder
-            .create_normal_table("normal_table_1", &test_table::normal_table_schema())
-            .await;
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "Delta Lake Error: Generic error: A Delta Lake table already exists at that location."
-        );
-    }
-
-    #[tokio::test]
-    async fn test_create_time_series_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_time_series_table().await;
-
-        assert!(
-            data_folder
-                .delta_table(TIME_SERIES_TABLE_NAME)
-                .await
-                .is_ok()
-        );
-
-        // Check that a row has been added to the time_series_table_metadata table.
-        let sql = "SELECT table_name, query_schema FROM metadata.time_series_table_metadata";
-        let batch = sql_and_concat(&data_folder.session_context, sql)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            **batch.column(0),
-            StringViewArray::from(vec![TIME_SERIES_TABLE_NAME])
-        );
+        assert_eq!(**batch.column(0), StringViewArray::from(vec![TABLE_NAME]));
         assert_eq!(
             **batch.column(1),
             BinaryViewArray::from_iter_values([&try_convert_schema_to_bytes(
-                &test_table::time_series_table_metadata().query_schema
+                &table::table_metadata().query_schema
             )
             .unwrap()])
         );
 
-        // Check that a row has been added to the time_series_table_field_columns table for each field column.
-        let sql = "SELECT table_name, column_name, column_index, error_bound_value, error_bound_is_relative, \
-                   generated_column_expr FROM metadata.time_series_table_field_columns ORDER BY column_name";
+        // Check that a row has been added to the column_metadata table for each column with an
+        // error bound or a generated column expression.
+        let sql = "SELECT table_name, column_name, column_index, error_bound_value, \
+                   error_bound_is_relative, generated_column_expr FROM metadata.column_metadata \
+                   ORDER BY column_index";
         let batch = sql_and_concat(&data_folder.session_context, sql)
             .await
             .unwrap();
 
         assert_eq!(
             **batch.column(0),
-            StringViewArray::from(vec![TIME_SERIES_TABLE_NAME, TIME_SERIES_TABLE_NAME])
+            StringViewArray::from(vec![TABLE_NAME, TABLE_NAME, TABLE_NAME])
         );
         assert_eq!(
             **batch.column(1),
-            StringViewArray::from(vec!["field_1", "field_2"])
+            StringViewArray::from(vec!["absolute_value", "generated_value", "relative_value"])
         );
-        assert_eq!(**batch.column(2), Int16Array::from(vec![1, 2]));
-        assert_eq!(**batch.column(3), Float32Array::from(vec![1.0, 5.0]));
-        assert_eq!(**batch.column(4), BooleanArray::from(vec![false, true]));
-        assert_eq!(**batch.column(5), BinaryViewArray::from(vec![None, None]));
+        assert_eq!(**batch.column(2), Int32Array::from(vec![2, 3, 4]));
+        assert_eq!(
+            **batch.column(3),
+            Float32Array::from(vec![Some(1.0), None, Some(5.0)])
+        );
+        assert_eq!(
+            **batch.column(4),
+            BooleanArray::from(vec![Some(false), None, Some(true)])
+        );
+
+        let generated_column_exprs = batch.column(5);
+        assert!(generated_column_exprs.is_null(0));
+        assert!(generated_column_exprs.is_valid(1));
+        assert!(generated_column_exprs.is_null(2));
     }
 
     #[tokio::test]
-    async fn test_create_existing_time_series_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_time_series_table().await;
+    async fn test_create_table_without_error_bounds_and_generated_columns() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
 
-        let result = data_folder
-            .create_time_series_table(&test_table::time_series_table_metadata())
-            .await;
+        data_folder
+            .create_table(&lossless_table_metadata())
+            .await
+            .unwrap();
+
+        // Columns that are stored losslessly do not have a row in the column_metadata table.
+        let sql = "SELECT table_name FROM metadata.column_metadata";
+        let batch = sql_and_concat(&data_folder.session_context, sql)
+            .await
+            .unwrap();
+
+        assert_eq!(batch.num_rows(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_create_existing_table() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
+
+        let result = data_folder.create_table(&table::table_metadata()).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
@@ -1362,12 +1176,18 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
 
-        let schema = Schema::new(vec![
+        let query_schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::UInt32, false),
             Field::new("name", DataType::Utf8View, false),
-        ]);
+        ]));
+        let table_metadata = TableMetadata::try_new(
+            "uint_table".to_owned(),
+            query_schema,
+            vec![ColumnMetadata::Stored(ErrorBound::Lossless); 2],
+        )
+        .unwrap();
 
-        let result = data_folder.create_normal_table("uint_table", &schema).await;
+        let result = data_folder.create_table(&table_metadata).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
@@ -1377,51 +1197,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_drop_normal_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
+    async fn test_drop_table() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
-        data_folder.drop_table("normal_table_2").await.unwrap();
+        data_folder.drop_table(TABLE_NAME).await.unwrap();
 
-        assert!(data_folder.delta_table("normal_table_2").await.is_err());
+        assert!(data_folder.delta_table(TABLE_NAME).await.is_err());
 
-        // Verify that normal_table_2 was deleted from the normal_table_metadata table.
-        let sql = "SELECT table_name FROM metadata.normal_table_metadata";
-        let batch = sql_and_concat(&data_folder.session_context, sql)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            **batch.column(0),
-            StringViewArray::from(vec!["normal_table_1"])
-        );
-    }
-
-    #[tokio::test]
-    async fn test_drop_time_series_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_time_series_table().await;
-
-        data_folder
-            .drop_table(TIME_SERIES_TABLE_NAME)
-            .await
-            .unwrap();
-
-        assert!(
-            data_folder
-                .delta_table(TIME_SERIES_TABLE_NAME)
-                .await
-                .is_err()
-        );
-
-        // Verify that the time series table was deleted from the time_series_table_metadata table.
-        let sql = "SELECT table_name FROM metadata.time_series_table_metadata";
+        // Verify that the table was deleted from the table_metadata table.
+        let sql = "SELECT table_name FROM metadata.table_metadata";
         let batch = sql_and_concat(&data_folder.session_context, sql)
             .await
             .unwrap();
 
         assert_eq!(batch.num_rows(), 0);
 
-        // Verify that the field columns were deleted from the time_series_table_field_columns table.
-        let sql = "SELECT table_name FROM metadata.time_series_table_field_columns";
+        // Verify that the columns were deleted from the column_metadata table.
+        let sql = "SELECT table_name FROM metadata.column_metadata";
         let batch = sql_and_concat(&data_folder.session_context, sql)
             .await
             .unwrap();
@@ -1431,7 +1223,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_drop_missing_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
         let result = data_folder.drop_table("missing_table").await;
 
@@ -1442,43 +1234,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_truncate_normal_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
+    async fn test_truncate_table() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
-        let mut delta_table = data_folder
-            .write_record_batches(
-                "normal_table_1",
-                vec![test_table::normal_table_record_batch()],
-            )
-            .await
-            .unwrap();
-
+        let mut delta_table = write_record_batch(&data_folder).await;
         assert_eq!(delta_table.get_file_uris().unwrap().count(), 1);
 
-        data_folder.truncate_table("normal_table_1").await.unwrap();
-
-        delta_table.load().await.unwrap();
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_truncate_time_series_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_time_series_table().await;
-
-        let mut delta_table = data_folder
-            .write_record_batches(
-                TIME_SERIES_TABLE_NAME,
-                vec![test_table::compressed_segments_record_batch()],
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 1);
-
-        data_folder
-            .truncate_table(TIME_SERIES_TABLE_NAME)
-            .await
-            .unwrap();
+        data_folder.truncate_table(TABLE_NAME).await.unwrap();
 
         delta_table.load().await.unwrap();
         assert_eq!(delta_table.get_file_uris().unwrap().count(), 0);
@@ -1486,7 +1248,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_truncate_missing_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
         let result = data_folder.truncate_table("missing_table").await;
 
@@ -1500,103 +1262,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_vacuum_normal_table() {
-        let (temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
+    async fn test_vacuum_table() {
+        let (temp_dir, data_folder) = create_data_folder_with_table().await;
 
-        data_folder
-            .write_record_batches(
-                "normal_table_1",
-                vec![test_table::normal_table_record_batch()],
-            )
-            .await
-            .unwrap();
+        write_record_batch(&data_folder).await;
+        data_folder.truncate_table(TABLE_NAME).await.unwrap();
 
-        data_folder.truncate_table("normal_table_1").await.unwrap();
+        // The stale Apache Parquet file should still exist on disk alongside the _delta_log folder.
+        assert_eq!(table::files_in_table_folder(&temp_dir).len(), 2);
 
-        // The stale Parquet file should still exist on disk alongside the _delta_log folder.
-        let table_path = format!(
-            "{}/tables/normal_table_1",
-            temp_dir.path().to_str().unwrap()
-        );
-        assert_eq!(std::fs::read_dir(&table_path).unwrap().count(), 2);
-
-        data_folder
-            .vacuum_table("normal_table_1", Some(0))
-            .await
-            .unwrap();
+        data_folder.vacuum_table(TABLE_NAME, Some(0)).await.unwrap();
 
         // Only the _delta_log folder should remain.
-        assert_eq!(std::fs::read_dir(&table_path).unwrap().count(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_vacuum_time_series_table() {
-        let (temp_dir, data_folder) = create_data_folder_and_create_time_series_table().await;
-
-        data_folder
-            .write_record_batches(
-                TIME_SERIES_TABLE_NAME,
-                vec![test_table::compressed_segments_record_batch()],
-            )
-            .await
-            .unwrap();
-
-        data_folder
-            .truncate_table(TIME_SERIES_TABLE_NAME)
-            .await
-            .unwrap();
-
-        // The stale Parquet file should still exist in the tag partition folder.
-        let column_path = format!(
-            "{}/tables/{}/field_column=0/tag=tag",
-            temp_dir.path().to_str().unwrap(),
-            TIME_SERIES_TABLE_NAME
-        );
-        assert_eq!(std::fs::read_dir(&column_path).unwrap().count(), 1);
-
-        data_folder
-            .vacuum_table(TIME_SERIES_TABLE_NAME, Some(0))
-            .await
-            .unwrap();
-
-        // The stale Parquet file should have been removed.
-        assert_eq!(std::fs::read_dir(&column_path).unwrap().count(), 0);
+        assert_eq!(table::files_in_table_folder(&temp_dir), vec!["_delta_log"]);
     }
 
     #[tokio::test]
     async fn test_vacuum_table_with_default_retention_period() {
-        let (temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
+        let (temp_dir, data_folder) = create_data_folder_with_table().await;
 
-        data_folder
-            .write_record_batches(
-                "normal_table_1",
-                vec![test_table::normal_table_record_batch()],
-            )
-            .await
-            .unwrap();
+        write_record_batch(&data_folder).await;
+        data_folder.truncate_table(TABLE_NAME).await.unwrap();
 
-        data_folder.truncate_table("normal_table_1").await.unwrap();
+        // Vacuum with None uses the default 7-day retention period, so the recently truncated file
+        // is not yet stale and should still exist on disk.
+        data_folder.vacuum_table(TABLE_NAME, None).await.unwrap();
 
-        // Vacuum with None uses the default 7-day retention period, so the recently
-        // truncated file is not yet stale and should still exist on disk.
-        data_folder
-            .vacuum_table("normal_table_1", None)
-            .await
-            .unwrap();
-
-        let table_path = format!(
-            "{}/tables/normal_table_1",
-            temp_dir.path().to_str().unwrap()
-        );
-        assert_eq!(std::fs::read_dir(&table_path).unwrap().count(), 2);
+        assert_eq!(table::files_in_table_folder(&temp_dir).len(), 2);
     }
 
     #[tokio::test]
     async fn test_vacuum_table_with_out_of_bounds_retention_period() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
         let result = data_folder
-            .vacuum_table("normal_table_1", Some(MAX_RETENTION_PERIOD_IN_SECONDS + 1))
+            .vacuum_table(TABLE_NAME, Some(MAX_RETENTION_PERIOD_IN_SECONDS + 1))
             .await;
 
         assert_eq!(
@@ -1610,7 +1310,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_vacuum_missing_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
         let result = data_folder.vacuum_table("missing_table", None).await;
 
@@ -1624,122 +1324,69 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_optimize_normal_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
+    async fn test_optimize_table() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
         // Each write is a separate commit, so four writes produce four small files.
         for _ in 0..4 {
-            data_folder
-                .write_record_batches(
-                    "normal_table_1",
-                    vec![test_table::normal_table_record_batch()],
-                )
-                .await
-                .unwrap();
+            write_record_batch(&data_folder).await;
         }
 
-        let rows_before = row_count(&data_folder, "normal_table_1").await;
-        assert_eq!(active_file_count(&data_folder, "normal_table_1").await, 4);
+        assert_eq!(active_file_count(&data_folder).await, 4);
 
-        data_folder
-            .optimize_table("normal_table_1", None)
-            .await
-            .unwrap();
+        data_folder.optimize_table(TABLE_NAME, None).await.unwrap();
 
         // The small files should be merged into a single active file with no rows lost or
         // duplicated.
-        assert_eq!(active_file_count(&data_folder, "normal_table_1").await, 1);
-        assert_eq!(row_count(&data_folder, "normal_table_1").await, rows_before);
+        assert_eq!(active_file_count(&data_folder).await, 1);
+        assert_eq!(row_count(&data_folder).await, 4 * ROW_COUNT);
     }
 
     #[tokio::test]
-    async fn test_optimize_time_series_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_time_series_table().await;
+    async fn test_optimize_table_commits_alongside_append() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
         // Each write is a separate commit, so four writes produce four small files.
         for _ in 0..4 {
-            data_folder
-                .write_record_batches(
-                    TIME_SERIES_TABLE_NAME,
-                    vec![test_table::compressed_segments_record_batch()],
-                )
-                .await
-                .unwrap();
+            write_record_batch(&data_folder).await;
         }
 
-        let rows_before = row_count(&data_folder, TIME_SERIES_TABLE_NAME).await;
-        assert_eq!(
-            active_file_count(&data_folder, TIME_SERIES_TABLE_NAME).await,
-            4
-        );
+        // The append is committed after the snapshot that OPTIMIZE plans from is loaded, as if it
+        // happened while OPTIMIZE was running. OPTIMIZE can still commit since the table uses
+        // WriteSerializable and the append is a blind append.
+        let delta_table = data_folder.delta_table(TABLE_NAME).await.unwrap();
+        write_record_batch(&data_folder).await;
+        delta_table.optimize().await.unwrap();
 
-        data_folder
-            .optimize_table(TIME_SERIES_TABLE_NAME, None)
-            .await
-            .unwrap();
-
-        // The small files should be merged into a single active file with no rows lost or
-        // duplicated.
-        assert_eq!(
-            active_file_count(&data_folder, TIME_SERIES_TABLE_NAME).await,
-            1
-        );
-        assert_eq!(
-            row_count(&data_folder, TIME_SERIES_TABLE_NAME).await,
-            rows_before
-        );
-    }
-
-    async fn row_count(data_folder: &DataFolder, table_name: &str) -> usize {
-        let delta_table = data_folder.delta_table(table_name).await.unwrap();
-        let (_table, stream) = delta_table.scan_table().await.unwrap();
-
-        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
-        batches.iter().map(|batch| batch.num_rows()).sum()
+        // The four files are merged and the appended file is kept, so no rows are lost.
+        assert_eq!(active_file_count(&data_folder).await, 2);
+        assert_eq!(row_count(&data_folder).await, 5 * ROW_COUNT);
     }
 
     #[tokio::test]
     async fn test_optimize_table_with_small_target_file_size() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
         // Each write is a separate commit, so four writes produce four small files.
         for _ in 0..4 {
-            data_folder
-                .write_record_batches(
-                    "normal_table_1",
-                    vec![test_table::normal_table_record_batch()],
-                )
-                .await
-                .unwrap();
+            write_record_batch(&data_folder).await;
         }
-
-        let files_before = active_file_count(&data_folder, "normal_table_1").await;
-        assert_eq!(files_before, 4);
 
         // A one-byte target is smaller than every existing file, so none of them are candidates for
         // merging, and the files should be left untouched.
         data_folder
-            .optimize_table("normal_table_1", Some(1))
+            .optimize_table(TABLE_NAME, Some(1))
             .await
             .unwrap();
 
-        assert_eq!(
-            active_file_count(&data_folder, "normal_table_1").await,
-            files_before
-        );
-    }
-
-    async fn active_file_count(data_folder: &DataFolder, table_name: &str) -> usize {
-        let delta_table = data_folder.delta_table(table_name).await.unwrap();
-
-        delta_table.get_file_uris().unwrap().count()
+        assert_eq!(active_file_count(&data_folder).await, 4);
     }
 
     #[tokio::test]
     async fn test_optimize_table_with_zero_target_file_size() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
-        let result = data_folder.optimize_table("normal_table_1", Some(0)).await;
+        let result = data_folder.optimize_table(TABLE_NAME, Some(0)).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
@@ -1749,7 +1396,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_optimize_missing_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
         let result = data_folder.optimize_table("missing_table", None).await;
 
@@ -1763,91 +1410,116 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_write_record_batches_to_normal_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
+    async fn test_table_version_and_file_sizes() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
-        let batch_to_write = test_table::normal_table_record_batch();
-        let delta_table = data_folder
-            .write_record_batches("normal_table_1", vec![batch_to_write.clone()])
+        write_record_batch(&data_folder).await;
+        let delta_table = write_record_batch(&data_folder).await;
+
+        let (version, file_sizes) = data_folder
+            .table_version_and_file_sizes(TABLE_NAME)
             .await
             .unwrap();
 
-        // Verify the write produced a Parquet file.
+        assert_eq!(version, delta_table.version());
+        assert_eq!(file_sizes.len(), 2);
+        assert!(file_sizes.iter().all(|file_size| *file_size > 0));
+    }
+
+    #[tokio::test]
+    async fn test_read_record_batches_and_file_paths() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
+
+        write_record_batch(&data_folder).await;
+        write_record_batch(&data_folder).await;
+
+        let (record_batches, read_file_paths) = data_folder
+            .read_record_batches_and_file_paths(TABLE_NAME)
+            .await
+            .unwrap();
+
+        let read_row_count: usize = record_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(read_row_count, ROW_COUNT * 2);
+        assert_eq!(read_file_paths, file_paths(&data_folder).await);
+    }
+
+    #[tokio::test]
+    async fn test_read_record_batches_and_file_paths_from_empty_table() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
+
+        let (record_batches, file_paths) = data_folder
+            .read_record_batches_and_file_paths(TABLE_NAME)
+            .await
+            .unwrap();
+
+        assert!(record_batches.is_empty());
+        assert!(file_paths.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_remove_files() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
+
+        write_record_batch(&data_folder).await;
+        let file_paths_to_remove = file_paths(&data_folder).await;
+        write_record_batch(&data_folder).await;
+
+        data_folder
+            .remove_files(TABLE_NAME, &file_paths_to_remove)
+            .await
+            .unwrap();
+
+        // Only the file written after the file paths were read should remain.
+        let remaining_file_paths = file_paths(&data_folder).await;
+        assert_eq!(remaining_file_paths.len(), 1);
+        assert!(!file_paths_to_remove.contains(&remaining_file_paths[0]));
+        assert_eq!(row_count(&data_folder).await, ROW_COUNT);
+    }
+
+    #[tokio::test]
+    async fn test_remove_files_with_missing_file() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
+
+        write_record_batch(&data_folder).await;
+        let mut file_paths_to_remove = file_paths(&data_folder).await;
+        file_paths_to_remove.push("missing_file.parquet".to_owned());
+
+        let result = data_folder
+            .remove_files(TABLE_NAME, &file_paths_to_remove)
+            .await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Invalid State Error: Some of the files to remove are no longer in the table 'test_table'."
+        );
+
+        // Nothing should be removed if any of the files are missing.
+        assert_eq!(active_file_count(&data_folder).await, 1);
+    }
+
+    #[tokio::test]
+    async fn test_write_record_batches() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
+
+        let delta_table = write_record_batch(&data_folder).await;
+
+        // Verify the write produced an Apache Parquet file.
         assert_eq!(delta_table.get_file_uris().unwrap().count(), 1);
 
         // Read the data back and verify the content.
-        let table_provider = delta_table.table_provider().build().await.unwrap();
-        data_folder
-            .session_context
-            .register_table("normal_table_1", Arc::new(table_provider))
-            .unwrap();
+        let (_table, stream) = delta_table.scan_table().await.unwrap();
+        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+        let read_batch = compute::concat_batches(&batches[0].schema(), &batches).unwrap();
 
-        let read_batch =
-            sql_and_concat(&data_folder.session_context, "SELECT * FROM normal_table_1")
-                .await
-                .unwrap();
-
-        assert_eq!(read_batch, batch_to_write);
+        assert_eq!(read_batch, table::table_record_batch(ROW_COUNT));
     }
 
     #[tokio::test]
-    async fn test_write_record_batches_to_time_series_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_time_series_table().await;
-
-        let batch_to_write = test_table::compressed_segments_record_batch();
-        let delta_table = data_folder
-            .write_record_batches(TIME_SERIES_TABLE_NAME, vec![batch_to_write.clone()])
-            .await
-            .unwrap();
-
-        // Verify the write produced a Parquet file.
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 1);
-
-        // Read the data back and verify the content. Partition columns are moved to the end by
-        // Delta Lake, so SELECT the columns in the original schema order.
-        let schema = test_table::time_series_table_metadata()
-            .compressed_schema
-            .clone();
-        let column_names: Vec<String> = schema
-            .fields()
-            .iter()
-            .map(|field| format!("\"{}\"", field.name()))
-            .collect();
-
-        let table_provider = delta_table.table_provider().build().await.unwrap();
-        data_folder
-            .session_context
-            .register_table(TIME_SERIES_TABLE_NAME, Arc::new(table_provider))
-            .unwrap();
-
-        let read_batch = sql_and_concat(
-            &data_folder.session_context,
-            &format!(
-                "SELECT {} FROM {}",
-                column_names.join(", "),
-                TIME_SERIES_TABLE_NAME
-            ),
-        )
-        .await
-        .unwrap();
-
-        // Delta Lake represents string partition columns as dictionary arrays. Convert the tag
-        // column back to its schema type before comparing it to the written batch.
-        let mut read_columns = read_batch.columns().to_vec();
-        let tag_column_index = read_batch.schema().index_of("tag").unwrap();
-        read_columns[tag_column_index] =
-            compute::cast(read_batch.column(tag_column_index), &DataType::Utf8View).unwrap();
-        let read_batch = RecordBatch::try_new(batch_to_write.schema(), read_columns).unwrap();
-
-        assert_eq!(read_batch, batch_to_write);
-    }
-
-    #[tokio::test]
-    async fn test_write_empty_vec_to_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
+    async fn test_write_empty_slice_to_table() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
         let delta_table = data_folder
-            .write_record_batches("normal_table_1", vec![])
+            .write_record_batches(TABLE_NAME, &[], HashSet::new())
             .await
             .unwrap();
 
@@ -1856,11 +1528,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_write_empty_record_batch_to_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
-        let empty_batch = RecordBatch::new_empty(Arc::new(test_table::normal_table_schema()));
+        let empty_batch = RecordBatch::new_empty(table::table_metadata().stored_schema);
         let delta_table = data_folder
-            .write_record_batches("normal_table_1", vec![empty_batch])
+            .write_record_batches(TABLE_NAME, &[empty_batch], HashSet::new())
             .await
             .unwrap();
 
@@ -1875,7 +1547,8 @@ mod tests {
         let result = data_folder
             .write_record_batches(
                 "missing_table",
-                vec![test_table::normal_table_record_batch()],
+                &[table::table_record_batch(ROW_COUNT)],
+                HashSet::new(),
             )
             .await;
 
@@ -1889,305 +1562,106 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_normal_table_is_normal_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
-        assert!(data_folder.is_normal_table("normal_table_1").await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn test_time_series_table_is_not_normal_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_time_series_table().await;
-        assert!(
-            !data_folder
-                .is_normal_table(TIME_SERIES_TABLE_NAME)
-                .await
-                .unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_missing_table_is_not_normal_table() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
-
-        assert!(!data_folder.is_normal_table("missing_table").await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn test_time_series_table_is_time_series_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_time_series_table().await;
-        assert!(
-            data_folder
-                .is_time_series_table(TIME_SERIES_TABLE_NAME)
-                .await
-                .unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_normal_table_is_not_time_series_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
-        assert!(
-            !data_folder
-                .is_time_series_table("normal_table_1")
-                .await
-                .unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_missing_table_is_not_time_series_table() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
-
-        assert!(
-            !data_folder
-                .is_time_series_table("missing_table")
-                .await
-                .unwrap()
-        );
-    }
-
-    #[tokio::test]
     async fn test_table_names() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
-        let time_series_table_metadata = test_table::time_series_table_metadata();
         data_folder
-            .create_time_series_table(&time_series_table_metadata)
+            .create_table(&lossless_table_metadata())
             .await
             .unwrap();
 
-        let table_names = data_folder.table_names().await.unwrap();
-        assert_eq!(
-            table_names,
-            vec!["normal_table_2", "normal_table_1", TIME_SERIES_TABLE_NAME]
-        );
+        // The order of the table names depends on the order of the files in the metadata table.
+        let mut table_names = data_folder.table_names().await.unwrap();
+        table_names.sort();
+
+        assert_eq!(table_names, vec!["lossless_table", TABLE_NAME]);
     }
 
     #[tokio::test]
-    async fn test_normal_table_names() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
+    async fn test_table_exists() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
-        let normal_table_names = data_folder.normal_table_names().await.unwrap();
-        assert_eq!(normal_table_names, vec!["normal_table_2", "normal_table_1"]);
+        assert!(data_folder.table_exists(TABLE_NAME).await.unwrap());
+        assert!(!data_folder.table_exists("missing_table").await.unwrap());
     }
 
     #[tokio::test]
-    async fn test_time_series_table_names() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_time_series_table().await;
+    async fn test_table_metadata() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
-        let time_series_table_names = data_folder.time_series_table_names().await.unwrap();
-        assert_eq!(time_series_table_names, vec![TIME_SERIES_TABLE_NAME]);
+        let table_metadata = data_folder.table_metadata().await.unwrap();
+
+        assert_eq!(table_metadata.len(), 1);
+        assert_eq!(*table_metadata[0], table::table_metadata());
     }
 
     #[tokio::test]
-    async fn test_normal_table_schema_for_existing_normal_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
+    async fn test_table_metadata_for_table() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
-        let schema = data_folder
-            .normal_table_schema("normal_table_1")
+        let table_metadata = data_folder
+            .table_metadata_for_table(TABLE_NAME)
             .await
             .unwrap();
 
-        assert_eq!(schema.as_ref(), &test_table::normal_table_schema());
+        assert_eq!(table_metadata, table::table_metadata());
     }
 
     #[tokio::test]
-    async fn test_normal_table_schema_for_missing_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_normal_tables().await;
+    async fn test_table_metadata_for_missing_table() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
-        let maybe_schema = data_folder.normal_table_schema("missing_table").await;
-
-        assert!(maybe_schema.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_time_series_table_metadata() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_time_series_table().await;
-
-        let time_series_table_metadata = data_folder.time_series_table_metadata().await.unwrap();
-
-        assert_eq!(
-            time_series_table_metadata.first().unwrap().name,
-            test_table::time_series_table_metadata().name,
-        );
-    }
-
-    #[tokio::test]
-    async fn test_time_series_table_metadata_for_existing_time_series_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_time_series_table().await;
-
-        let time_series_table_metadata = data_folder
-            .time_series_table_metadata_for_time_series_table(TIME_SERIES_TABLE_NAME)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            time_series_table_metadata.name,
-            test_table::time_series_table_metadata().name,
-        );
-    }
-
-    #[tokio::test]
-    async fn test_time_series_table_metadata_for_missing_time_series_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_time_series_table().await;
-
-        let result = data_folder
-            .time_series_table_metadata_for_time_series_table("missing_table")
-            .await;
+        let result = data_folder.table_metadata_for_table("missing_table").await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            "Invalid Argument Error: No metadata for time series table named 'missing_table'."
+            "Invalid Argument Error: No metadata for table named 'missing_table'."
         );
     }
 
     #[tokio::test]
-    async fn test_time_series_table_metadata_for_registered_time_series_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_time_series_table().await;
+    async fn test_table_metadata_for_registered_table() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
         data_folder
             .register_tables(Arc::new(NoOpDataSink {}))
             .await
             .unwrap();
 
-        let metadata = data_folder
-            .time_series_table_metadata_for_registered_time_series_table(TIME_SERIES_TABLE_NAME)
+        let table_metadata = data_folder
+            .table_metadata_for_registered_table(TABLE_NAME)
             .await;
 
-        assert_eq!(
-            metadata.unwrap().as_ref(),
-            &test_table::time_series_table_metadata(),
-        );
+        assert_eq!(*table_metadata.unwrap(), table::table_metadata());
     }
 
     #[tokio::test]
-    async fn test_time_series_table_metadata_for_unregistered_time_series_table() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_time_series_table().await;
+    async fn test_table_metadata_for_unregistered_table() {
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
-        let metadata = data_folder
-            .time_series_table_metadata_for_registered_time_series_table(TIME_SERIES_TABLE_NAME)
+        let table_metadata = data_folder
+            .table_metadata_for_registered_table(TABLE_NAME)
             .await;
 
-        assert!(metadata.is_none());
+        assert!(table_metadata.is_none());
     }
 
-    #[tokio::test]
-    async fn test_error_bound() {
-        let (_temp_dir, data_folder) = create_data_folder_and_create_time_series_table().await;
-
-        let error_bounds = data_folder
-            .error_bounds(TIME_SERIES_TABLE_NAME, 4)
-            .await
-            .unwrap();
-
-        let values: Vec<f32> = error_bounds
-            .iter()
-            .map(|error_bound| match error_bound {
-                ErrorBound::Absolute(value) => *value,
-                ErrorBound::Relative(value) => *value,
-                ErrorBound::Lossless => 0.0,
-            })
-            .collect();
-
-        assert_eq!(values, &[0.0, 1.0, 5.0, 0.0]);
-    }
-
-    #[tokio::test]
-    async fn test_generated_columns() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
-
+    fn lossless_table_metadata() -> TableMetadata {
         let query_schema = Arc::new(Schema::new(vec![
-            Field::new("timestamp", ArrowTimestamp::DATA_TYPE, false),
-            Field::new("field_1", ArrowValue::DATA_TYPE, false),
-            Field::new("field_2", ArrowValue::DATA_TYPE, false),
-            Field::new("tag", DataType::Utf8View, false),
-            Field::new("generated_column_1", ArrowValue::DATA_TYPE, false),
-            Field::new("generated_column_2", ArrowValue::DATA_TYPE, false),
+            Field::new("timestamp", ArrowTimestamp::DATA_TYPE, true),
+            Field::new("value", DataType::Float32, true),
         ]));
 
-        let error_bounds = vec![ErrorBound::Lossless; query_schema.fields.len()];
-
-        let plus_one_column = Some(GeneratedColumn {
-            expr: col("field_1") + Literal(Int64(Some(1)), None),
-            source_columns: vec![1],
-        });
-
-        let addition_column = Some(GeneratedColumn {
-            expr: col("field_1") + col("field_2"),
-            source_columns: vec![1, 2],
-        });
-
-        let expected_generated_columns =
-            vec![None, None, None, None, plus_one_column, addition_column];
-
-        let time_series_table_metadata = TimeSeriesTableMetadata::try_new(
-            "generated_columns_table".to_owned(),
+        TableMetadata::try_new(
+            "lossless_table".to_owned(),
             query_schema,
-            error_bounds,
-            expected_generated_columns.clone(),
+            vec![ColumnMetadata::Stored(ErrorBound::Lossless); 2],
         )
-        .unwrap();
-
-        data_folder
-            .create_time_series_table(&time_series_table_metadata)
-            .await
-            .unwrap();
-
-        let df_schema = time_series_table_metadata
-            .query_schema
-            .to_dfschema()
-            .unwrap();
-        let generated_columns = data_folder
-            .generated_columns("generated_columns_table", &df_schema)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            generated_columns[0..generated_columns.len() - 1],
-            expected_generated_columns[0..expected_generated_columns.len() - 1]
-        );
-
-        // Sort the source columns to ensure the order is consistent.
-        let mut last_generated_column = generated_columns.last().unwrap().clone().unwrap();
-        last_generated_column.source_columns.sort();
-
-        assert_eq!(
-            &Some(last_generated_column),
-            expected_generated_columns.last().unwrap()
-        );
+        .unwrap()
     }
 
-    async fn create_data_folder_and_create_normal_tables() -> (TempDir, DataFolder) {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
-
-        let normal_table_schema = test_table::normal_table_schema();
-        data_folder
-            .create_normal_table("normal_table_1", &normal_table_schema)
-            .await
-            .unwrap();
-
-        data_folder
-            .create_normal_table("normal_table_2", &normal_table_schema)
-            .await
-            .unwrap();
-
-        (temp_dir, data_folder)
-    }
-
-    async fn create_data_folder_and_create_time_series_table() -> (TempDir, DataFolder) {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
-
-        let time_series_table_metadata = test_table::time_series_table_metadata();
-        data_folder
-            .create_time_series_table(&time_series_table_metadata)
-            .await
-            .unwrap();
-
-        (temp_dir, data_folder)
+    async fn active_file_count(data_folder: &DataFolder) -> usize {
+        let delta_table = data_folder.delta_table(TABLE_NAME).await.unwrap();
+        delta_table.get_file_uris().unwrap().count()
     }
 }

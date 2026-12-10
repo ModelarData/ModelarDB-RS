@@ -19,11 +19,24 @@ use std::path::Path as StdPath;
 
 use modelardb_storage::data_folder::DataFolder;
 
-use crate::BUCKET_AND_CONTAINER_NAME;
+use crate::{BUCKET_AND_CONTAINER_NAME, table};
 
 /// Return a [`DataFolder`] storing data in memory for testing.
 pub async fn in_memory_data_folder() -> DataFolder {
     DataFolder::open_memory().await.unwrap()
+}
+
+/// Return a [`DataFolder`] storing data on local disk for testing with the table created by
+/// [`TABLE_SQL`](table::TABLE_SQL).
+pub async fn local_file_system_data_folder_with_table(data_folder_path: &StdPath) -> DataFolder {
+    let data_folder = local_file_system_data_folder(data_folder_path).await;
+
+    data_folder
+        .create_table(&table::table_metadata())
+        .await
+        .unwrap();
+
+    data_folder
 }
 
 /// Return a [`DataFolder`] storing data on local disk for testing.

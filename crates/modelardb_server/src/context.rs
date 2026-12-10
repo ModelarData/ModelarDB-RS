@@ -19,19 +19,18 @@
 use std::path::Path as StdPath;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::Schema;
 use datafusion::catalog::SchemaProvider;
 use modelardb_types::flight::protocol;
-use modelardb_types::types::TimeSeriesTableMetadata;
+use modelardb_types::types::TableMetadata;
 use sysinfo::{Disks, System};
 use tokio::sync::RwLock;
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::cluster::ClusterMode;
-use crate::configuration::{ConfigurationManager, WalMode};
-use crate::error::{ModelarDbServerError, Result};
+use crate::configuration::ConfigurationManager;
+use crate::error::{ModelarDbServerError, Result, table_does_not_exist_error};
 use crate::storage::StorageEngine;
-use crate::storage::data_sinks::{NormalTableDataSink, TimeSeriesTableDataSink};
+use crate::storage::data_sink::TableDataSink;
 use crate::{DataFolders, ServerArgs};
 
 /// Provides access to the system's configuration and components.
@@ -40,300 +39,135 @@ pub struct Context {
     pub data_folders: DataFolders,
     /// Updatable configuration of the server.
     pub configuration_manager: Arc<RwLock<ConfigurationManager>>,
-    /// Manages all uncompressed and compressed data in the system.
-    pub storage_engine: Arc<RwLock<StorageEngine>>,
+    /// Manages all data ingested into the system.
+    pub storage_engine: Arc<StorageEngine>,
 }
 
 impl Context {
-    /// Create the components needed in the [`Context`] and use them to create the [`Context`]. If the
-    /// configuration manager or storage engine could not be created, [`ModelarDbServerError`] is
-    /// returned.
+    /// Create the components needed in the [`Context`] and use them to create the [`Context`]. If
+    /// the configuration manager or storage engine could not be created, [`ModelarDbServerError`]
+    /// is returned.
     pub async fn try_new(
         data_folders: DataFolders,
         cluster_mode: ClusterMode,
         args: ServerArgs,
     ) -> Result<Self> {
-        let configuration_manager = Arc::new(RwLock::new(
-            ConfigurationManager::try_new(
-                data_folders.local_data_folder.clone(),
-                cluster_mode,
-                args,
-            )
-            .await?,
-        ));
+        let configuration_manager = ConfigurationManager::try_new(
+            data_folders.local_data_folder.clone(),
+            cluster_mode,
+            args,
+        )
+        .await?;
 
-        let wal_mode = configuration_manager.read().await.wal_mode().clone();
-
-        let storage_engine = Arc::new(RwLock::new(
-            StorageEngine::try_new(data_folders.clone(), wal_mode, &configuration_manager).await?,
-        ));
+        let storage_engine = StorageEngine::try_new(&data_folders, &configuration_manager).await?;
 
         Ok(Context {
             data_folders,
-            configuration_manager,
+            configuration_manager: Arc::new(RwLock::new(configuration_manager)),
             storage_engine,
         })
     }
 
-    /// Create a normal table with `name` and `schema`. Returns [`ModelarDbServerError`] if the
-    /// table could not be created.
-    pub(crate) async fn create_normal_table(&self, name: &str, schema: &Schema) -> Result<()> {
-        self.check_table_does_not_exist(name).await?;
-        self.register_and_save_normal_table(name, schema).await?;
+    /// Create a table with `table_metadata`, save it to the Delta Lake, add it to the storage
+    /// engine, and register it with Apache DataFusion. If the table already exists or could not be
+    /// created, [`ModelarDbServerError`] is returned.
+    pub(crate) async fn create_table(&self, table_metadata: Arc<TableMetadata>) -> Result<()> {
+        let table_name = &table_metadata.name;
+        if self.table_exists(table_name)? {
+            return Err(ModelarDbServerError::InvalidArgument(format!(
+                "Table with name '{table_name}' already exists."
+            )));
+        }
 
-        Ok(())
-    }
-
-    /// Create a normal table, register it with Apache DataFusion, and save it to the Delta Lake. If
-    /// the normal table exists, cannot be registered with Apache DataFusion, or cannot be saved to
-    /// the Delta Lake, return [`ModelarDbServerError`] error.
-    async fn register_and_save_normal_table(
-        &self,
-        table_name: &str,
-        schema: &Schema,
-    ) -> Result<()> {
-        // Create an empty Delta Lake table and save the normal table metadata to the Delta Lake.
+        // Create an empty Delta Lake table and save the table metadata to the Delta Lake.
         self.data_folders
             .local_data_folder
-            .create_normal_table(table_name, schema)
+            .create_table(&table_metadata)
             .await?;
 
-        // Register the normal table with Apache DataFusion.
-        self.register_normal_table(table_name).await?;
+        // The table is added to the storage engine before it is registered with Apache DataFusion.
+        // INSERT and do_put both find the table through Apache DataFusion, so data cannot reach the
+        // table before the storage engine can ingest it.
+        self.storage_engine
+            .create_table(table_metadata.clone())
+            .await?;
 
-        info!("Created normal table '{}'.", table_name);
+        self.register_table(table_metadata.clone()).await?;
+
+        info!("Created table '{}'.", table_metadata.name);
 
         Ok(())
     }
 
-    /// Create a time series table with `time_series_table_metadata`. Returns
-    /// [`ModelarDbServerError`] if the time series table could not be created.
-    pub(crate) async fn create_time_series_table(
-        &self,
-        time_series_table_metadata: &TimeSeriesTableMetadata,
-    ) -> Result<()> {
-        self.check_table_does_not_exist(&time_series_table_metadata.name)
-            .await?;
-        self.register_and_save_time_series_table(time_series_table_metadata)
-            .await?;
+    /// For each table saved in the Delta Lake, register the table in Apache DataFusion. If the
+    /// tables could not be retrieved from the Delta Lake or a table could not be registered, return
+    /// [`ModelarDbServerError`].
+    pub async fn register_tables(&self) -> Result<()> {
+        // We register the tables from the local data folder to avoid registering tables that
+        // TableDataSink cannot write data to.
+        let table_metadata = self.data_folders.local_data_folder.table_metadata().await?;
 
-        // Create a file in the write-ahead log to log uncompressed data for the table.
-        let configuration_manager = self.configuration_manager.read().await;
-        if let WalMode::Enabled(write_ahead_log) = configuration_manager.wal_mode() {
-            let mut write_ahead_log = write_ahead_log.write().await;
-            write_ahead_log
-                .create_table_log(time_series_table_metadata)
-                .await?;
+        for metadata in table_metadata {
+            self.register_table(metadata).await?;
         }
 
         Ok(())
     }
 
-    /// Create a time series table, register it in Apache DataFusion, and save it to the Delta Lake.
-    /// If the time series table exists, cannot be registered with Apache DataFusion, or cannot be
-    /// saved to the Delta Lake, return [`ModelarDbServerError`] error.
-    async fn register_and_save_time_series_table(
-        &self,
-        time_series_table_metadata: &TimeSeriesTableMetadata,
-    ) -> Result<()> {
-        // Create an empty Delta Lake table and save the time series table metadata to the Delta Lake.
-        self.data_folders
-            .local_data_folder
-            .create_time_series_table(time_series_table_metadata)
-            .await?;
-
-        // Register the time series table with Apache DataFusion.
-        self.register_time_series_table(Arc::new(time_series_table_metadata.clone()))
-            .await?;
-
-        info!(
-            "Created time series table '{}'.",
-            time_series_table_metadata.name
-        );
-
-        Ok(())
-    }
-
-    /// For each normal table saved in the Delta Lake, register the normal table in Apache
-    /// DataFusion. If the normal tables could not be retrieved from the Delta Lake or a normal
-    /// table could not be registered, return [`ModelarDbServerError`].
-    pub async fn register_normal_tables(&self) -> Result<()> {
-        // We register the normal tables in the local data folder to avoid registering tables that
-        // NormalTableDataSink cannot write data to.
-        let table_names = self
-            .data_folders
-            .local_data_folder
-            .normal_table_names()
-            .await?;
-
-        for table_name in table_names {
-            self.register_normal_table(&table_name).await?;
-        }
-
-        Ok(())
-    }
-
-    /// Register the normal table with `table_name` in Apache DataFusion. If the normal table does
-    /// not exist or could not be registered with Apache DataFusion, return
-    /// [`ModelarDbServerError`]. [`modelardb_storage::data_folder::DataFolder::register_tables()`]
-    /// is not used so a unique [`NormalTableDataSink`] can be passed per table.
-    async fn register_normal_table(&self, table_name: &str) -> Result<()> {
+    /// Register the table with `table_metadata` in Apache DataFusion. If the table does not exist
+    /// or could not be registered with Apache DataFusion, return [`ModelarDbServerError`].
+    /// [`modelardb_storage::data_folder::DataFolder::register_tables()`] is not used, so a unique
+    /// [`TableDataSink`] can be passed per table.
+    async fn register_table(&self, table_metadata: Arc<TableMetadata>) -> Result<()> {
         let session_context = self.data_folders.query_data_folder.session_context();
 
         let delta_table = self
             .data_folders
             .query_data_folder
-            .delta_table(table_name)
+            .delta_table(&table_metadata.name)
             .await?;
 
-        let table_provider = delta_table.table_provider().await?;
-
-        let normal_table_data_sink = Arc::new(NormalTableDataSink::new(
-            table_name.to_owned(),
-            table_provider.schema(),
+        let table_data_sink = Arc::new(TableDataSink::new(
+            table_metadata.clone(),
             self.storage_engine.clone(),
         ));
 
-        modelardb_storage::register_normal_table(
+        modelardb_storage::register_table(
             session_context,
-            table_name,
             delta_table,
-            normal_table_data_sink,
+            table_metadata.clone(),
+            table_data_sink,
         )
         .await?;
 
-        info!("Registered normal table '{table_name}'.");
+        info!("Registered table '{}'.", table_metadata.name);
 
         Ok(())
     }
 
-    /// For each time series table saved in the Delta Lake, register the time series table in Apache
-    /// DataFusion. If the time series tables could not be retrieved from the Delta Lake or a time
-    /// series table could not be registered, return [`ModelarDbServerError`].
-    pub async fn register_time_series_tables(&self) -> Result<()> {
-        // We register the time series tables in the local data folder to avoid registering tables
-        // that TimeSeriesTableDataSink cannot write data to.
-        let time_series_table_metadata = self
-            .data_folders
-            .local_data_folder
-            .time_series_table_metadata()
-            .await?;
-
-        for metadata in time_series_table_metadata {
-            self.register_time_series_table(metadata).await?;
-        }
-
-        Ok(())
-    }
-
-    /// Register the time series table with `time_series_table_metadata` in Apache DataFusion. If
-    /// the time series table does not exist or could not be registered with Apache DataFusion,
-    /// return [`ModelarDbServerError`].
-    /// [`modelardb_storage::data_folder::DataFolder::register_tables()`] is not used so a unique
-    /// [`TimeSeriesTableDataSink`] can be passed per table.
-    async fn register_time_series_table(
-        &self,
-        time_series_table_metadata: Arc<TimeSeriesTableMetadata>,
-    ) -> Result<()> {
-        let session_context = self.data_folders.query_data_folder.session_context();
-
-        let delta_table = self
-            .data_folders
-            .query_data_folder
-            .delta_table(&time_series_table_metadata.name)
-            .await?;
-
-        let time_series_table_data_sink = Arc::new(TimeSeriesTableDataSink::new(
-            time_series_table_metadata.clone(),
-            self.storage_engine.clone(),
-        ));
-
-        modelardb_storage::register_time_series_table(
-            session_context,
-            delta_table,
-            time_series_table_metadata.clone(),
-            time_series_table_data_sink,
-        )?;
-
-        info!(
-            "Registered time series table '{}'.",
-            &time_series_table_metadata.name
-        );
-
-        Ok(())
-    }
-
-    /// For each time series table in the local data folder, use the write-ahead log to replay any
-    /// data that was written to the storage engine but not compressed and saved to disk. Note that
-    /// this method should only be called before the storage engine starts ingesting data to avoid
-    /// replaying data that is currently in memory.
+    /// Use the write-ahead log to replay any data that was ingested into the storage engine but not
+    /// saved to disk. Note that this method should only be called before the storage engine starts
+    /// ingesting data to avoid replaying data that is currently in memory.
     pub(super) async fn replay_write_ahead_log(&self) -> Result<()> {
-        let configuration_manager = self.configuration_manager.read().await;
-        let write_ahead_log = match configuration_manager.wal_mode() {
-            WalMode::Enabled(write_ahead_log) => write_ahead_log.write().await,
-            WalMode::Disabled => {
-                warn!("WAL is disabled.");
-                return Ok(());
-            }
-        };
-
-        let local_data_folder = &self.data_folders.local_data_folder;
-        let mut storage_engine = self.storage_engine.write().await;
-
-        for metadata in local_data_folder.time_series_table_metadata().await? {
-            let unpersisted_batches =
-                write_ahead_log.unpersisted_batches_in_table_log(&metadata.name)?;
-
-            if !unpersisted_batches.is_empty() {
-                warn!(
-                    table = %metadata.name,
-                    batch_count = unpersisted_batches.len(),
-                    "Replaying unpersisted batches for time series table."
-                );
-            }
-
-            for (batch_id, batch) in unpersisted_batches {
-                storage_engine.insert_data_points_with_batch_id(
-                    metadata.clone(),
-                    batch,
-                    Some(batch_id),
-                )?;
-            }
-        }
-
-        Ok(())
+        self.storage_engine.replay_write_ahead_log().await
     }
 
     /// Drop the table with `table_name` if it exists. The table is deregistered from the Apache
     /// Arrow Datafusion session context and deleted from the storage engine and Delta Lake. If the
     /// table does not exist or if it could not be dropped, [`ModelarDbServerError`] is returned.
     pub async fn drop_table(&self, table_name: &str) -> Result<()> {
-        // Deregistering the table from the Apache DataFusion session context and deleting the table
-        // from the storage engine does not require the table to exist, so the table is checked first.
-        if self.check_table_does_not_exist(table_name).await.is_ok() {
+        // Deregistering the table from the Apache DataFusion session context does not require the
+        // table to exist, so the table is checked first.
+        if !self.table_exists(table_name)? {
             return Err(table_does_not_exist_error(table_name));
         }
 
         // Deregister the table from the Apache DataFusion session context. This is done first to
-        // avoid data being ingested into the table while it is being deleted.
+        // avoid data being ingested into the table while it is being dropped.
         let session_context = self.data_folders.query_data_folder.session_context();
         session_context.deregister_table(table_name)?;
 
-        self.drop_table_from_storage_engine(table_name).await?;
-
-        let local_data_folder = &self.data_folders.local_data_folder;
-
-        // If the table is a time series table, delete the table log file from the write-ahead log.
-        if local_data_folder.is_time_series_table(table_name).await? {
-            let configuration_manager = self.configuration_manager.read().await;
-            if let WalMode::Enabled(write_ahead_log) = configuration_manager.wal_mode() {
-                let mut write_ahead_log = write_ahead_log.write().await;
-                write_ahead_log.remove_table_log(table_name)?;
-            }
-        }
-
-        // Drop the table from the Delta Lake.
-        local_data_folder.drop_table(table_name).await?;
+        self.storage_engine.drop_table(table_name).await?;
 
         // In a cluster, the table is dropped from the remote data folder by the node that received
         // the statement. The other nodes still have the table in their cache, so it is removed here
@@ -349,44 +183,12 @@ impl Context {
     /// from the storage engine, write-ahead log, and Delta Lake. If the table does not exist or if
     /// it could not be truncated, [`ModelarDbServerError`] is returned.
     pub async fn truncate_table(&self, table_name: &str) -> Result<()> {
-        // Deleting the table from the storage engine does not require the table to exist, so the
-        // table is checked first.
-        if self.check_table_does_not_exist(table_name).await.is_ok() {
+        // Check if the table exists first to provide a consistent error message if it does not.
+        if !self.table_exists(table_name)? {
             return Err(table_does_not_exist_error(table_name));
         }
 
-        self.drop_table_from_storage_engine(table_name).await?;
-
-        let local_data_folder = &self.data_folders.local_data_folder;
-
-        // If the table is a time series table, truncate the table log file from the write-ahead
-        // log to ensure data is not retained and replayed upon restart.
-        if local_data_folder.is_time_series_table(table_name).await? {
-            let configuration_manager = self.configuration_manager.read().await;
-            if let WalMode::Enabled(write_ahead_log) = configuration_manager.wal_mode() {
-                // We use a read lock since the specific table log is locked internally before being truncated.
-                let write_ahead_log = write_ahead_log.read().await;
-                write_ahead_log.truncate_table_log(table_name)?;
-            }
-        }
-
-        // Delete the table data from the Delta Lake.
-        local_data_folder.truncate_table(table_name).await?;
-
-        Ok(())
-    }
-
-    /// Drop the table from the storage engine by flushing the data managers and clearing the
-    /// table from the data transfer component. The table is marked as dropped in the data transfer
-    /// component first to avoid transferring data to the remote data folder when flushing. If the
-    /// table could not be dropped, [`ModelarDbServerError`] is returned.
-    async fn drop_table_from_storage_engine(&self, table_name: &str) -> Result<()> {
-        let storage_engine = self.storage_engine.write().await;
-        storage_engine.mark_table_as_dropped(table_name).await;
-        storage_engine.flush().await?;
-        storage_engine.clear_table(table_name).await;
-
-        Ok(())
+        self.storage_engine.truncate_table(table_name).await
     }
 
     /// Vacuum the table with `table_name` if it exists. If a retention period is not given, the
@@ -400,10 +202,13 @@ impl Context {
         maybe_retention_period_in_seconds: Option<u64>,
     ) -> Result<()> {
         // Check if the table exists first to provide a consistent error message if it does not.
-        if self.check_table_does_not_exist(table_name).await.is_ok() {
+        if !self.table_exists(table_name)? {
             return Err(table_does_not_exist_error(table_name));
         }
 
+        // The table is vacuumed without holding any locks in the storage engine since a vacuum
+        // only deletes files that are no longer part of the table and older than the retention
+        // period.
         self.data_folders
             .local_data_folder
             .vacuum_table(table_name, maybe_retention_period_in_seconds)
@@ -422,68 +227,38 @@ impl Context {
         maybe_target_size_in_bytes: Option<u64>,
     ) -> Result<()> {
         // Check if the table exists first to provide a consistent error message if it does not.
-        if self.check_table_does_not_exist(table_name).await.is_ok() {
+        if !self.table_exists(table_name)? {
             return Err(table_does_not_exist_error(table_name));
         }
 
-        self.data_folders
-            .local_data_folder
+        self.storage_engine
             .optimize_table(table_name, maybe_target_size_in_bytes)
-            .await?;
-
-        Ok(())
+            .await
     }
 
-    /// Lookup the [`TimeSeriesTableMetadata`] of the time series table with name `table_name` if it
-    /// exists. Specifically, the method returns:
-    /// * [`TimeSeriesTableMetadata`] if a time series table with the name `table_name` exists.
-    /// * [`None`] if a normal table with the name `table_name` exists.
-    /// * [`ModelarDbServerError`] if the default catalog, the default schema, a normal table with
-    ///   the name `table_name`, or a time series table with the name `table_name` does not exist.
-    pub async fn time_series_table_metadata_from_default_database_schema(
+    /// Return the [`TableMetadata`] of the table with the name `table_name` if it exists in the
+    /// default database schema. If the default catalog, the default schema, or the table does not
+    /// exist, [`ModelarDbServerError`] is returned.
+    pub async fn table_metadata_from_default_database_schema(
         &self,
         table_name: &str,
-    ) -> Result<Option<Arc<TimeSeriesTableMetadata>>> {
+    ) -> Result<Arc<TableMetadata>> {
         let database_schema = self.default_database_schema()?;
 
-        let maybe_time_series_table = database_schema
+        let table_provider = database_schema
             .table(table_name)
             .await?
             .ok_or_else(|| table_does_not_exist_error(table_name))?;
 
-        let maybe_time_series_table_metadata =
-            modelardb_storage::maybe_table_provider_to_time_series_table_metadata(
-                maybe_time_series_table,
-            );
-
-        Ok(maybe_time_series_table_metadata)
+        modelardb_storage::maybe_table_provider_to_table_metadata(table_provider)
+            .ok_or_else(|| table_does_not_exist_error(table_name))
     }
 
-    /// Return [`ModelarDbServerError`] if a table named `table_name` exists in the default catalog.
-    pub async fn check_table_does_not_exist(&self, table_name: &str) -> Result<()> {
-        let maybe_schema = self.schema_of_table_in_default_database_schema(table_name);
-        if maybe_schema.await.is_ok() {
-            return Err(ModelarDbServerError::InvalidArgument(format!(
-                "Table with name '{table_name}' already exists."
-            )));
-        }
-        Ok(())
-    }
-
-    /// Return the schema of `table_name` if the table exists in the default database schema,
-    /// otherwise a [`ModelarDbServerError`] indicating at what level the lookup failed is returned.
-    pub async fn schema_of_table_in_default_database_schema(
-        &self,
-        table_name: &str,
-    ) -> Result<Arc<Schema>> {
-        let database_schema = self.default_database_schema()?;
-
-        let table = database_schema
-            .table(table_name)
-            .await?
-            .ok_or_else(|| table_does_not_exist_error(table_name))?;
-
-        Ok(table.schema())
+    /// Return `true` if a table named `table_name` exists in the default database schema, otherwise
+    /// `false`. If the default catalog or the default schema does not exist, return
+    /// [`ModelarDbServerError`].
+    fn table_exists(&self, table_name: &str) -> Result<bool> {
+        Ok(self.default_database_schema()?.table_exist(table_name))
     }
 
     /// Return the default database schema if it exists, otherwise a [`ModelarDbServerError`]
@@ -523,27 +298,11 @@ impl Context {
         let (used_disk_space_in_bytes, total_disk_space_in_bytes) =
             self.local_data_folder_disk_space();
 
-        let configuration_manager = self.configuration_manager.read().await;
-        let storage_engine = self.storage_engine.read().await;
-
-        let ingested_reserved_memory_in_bytes =
-            configuration_manager.ingested_reserved_memory_in_bytes();
-        let uncompressed_reserved_memory_in_bytes =
-            configuration_manager.uncompressed_reserved_memory_in_bytes();
-        let compressed_reserved_memory_in_bytes =
-            configuration_manager.compressed_reserved_memory_in_bytes();
-
-        // The used memory is the reserved memory minus the available remaining memory. The
-        // remaining memory can be negative when the reserved memory is decreased below what is
-        // currently in use, so treat a negative value as zero.
-        let ingested_used_memory_in_bytes = ingested_reserved_memory_in_bytes
-            - storage_engine.remaining_ingested_memory_in_bytes().max(0) as u64;
-        let uncompressed_used_memory_in_bytes = uncompressed_reserved_memory_in_bytes
-            - storage_engine
-                .remaining_uncompressed_memory_in_bytes()
-                .max(0) as u64;
-        let compressed_used_memory_in_bytes = compressed_reserved_memory_in_bytes
-            - storage_engine.remaining_compressed_memory_in_bytes().max(0) as u64;
+        let ingested_reserved_memory_in_bytes = self
+            .configuration_manager
+            .read()
+            .await
+            .ingested_reserved_memory_in_bytes();
 
         protocol::NodeMetrics {
             cpu_usage_percentage,
@@ -552,12 +311,8 @@ impl Context {
             total_memory_in_bytes,
             used_disk_space_in_bytes,
             total_disk_space_in_bytes,
-            ingested_used_memory_in_bytes,
+            ingested_used_memory_in_bytes: self.storage_engine.ingested_used_memory_in_bytes(),
             ingested_reserved_memory_in_bytes,
-            uncompressed_used_memory_in_bytes,
-            uncompressed_reserved_memory_in_bytes,
-            compressed_used_memory_in_bytes,
-            compressed_reserved_memory_in_bytes,
         }
     }
 
@@ -588,239 +343,130 @@ impl Context {
     }
 }
 
-/// Return a [`ModelarDbServerError`] indicating that a table with `table_name` does not exist.
-fn table_does_not_exist_error(table_name: &str) -> ModelarDbServerError {
-    ModelarDbServerError::InvalidArgument(format!("Table with name '{table_name}' does not exist."))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use clap::Parser;
     use modelardb_storage::data_folder::DataFolder;
-    use modelardb_test::table::{self, NORMAL_TABLE_NAME, TIME_SERIES_TABLE_NAME};
+    use modelardb_test::table::{self, TABLE_NAME};
     use modelardb_types::types::{MAX_RETENTION_PERIOD_IN_SECONDS, Node, ServerMode};
     use tempfile::TempDir;
 
-    // Tests for Context.
+    const MISSING_TABLE_NAME: &str = "missing_table";
+
+    // Tests for create_table().
     #[tokio::test]
-    async fn test_create_normal_table() {
+    async fn test_create_table() {
         let temp_dir = tempfile::tempdir().unwrap();
         let context = create_context(&temp_dir).await;
 
         context
-            .create_normal_table(NORMAL_TABLE_NAME, &table::normal_table_schema())
+            .create_table(Arc::new(table::table_metadata()))
             .await
             .unwrap();
 
         // A Delta Lake log should be created to save the schema.
-        let folder_path = temp_dir
-            .path()
-            .join("tables")
-            .join(NORMAL_TABLE_NAME)
-            .join("_delta_log");
+        assert_eq!(table::files_in_table_folder(&temp_dir), vec!["_delta_log"]);
 
-        assert!(folder_path.exists());
-
-        // The normal table should be saved to the Delta Lake.
-        assert!(
-            context
-                .data_folders
-                .local_data_folder
-                .is_normal_table(NORMAL_TABLE_NAME)
-                .await
-                .unwrap()
-        );
-
-        // The normal table should be registered in the Apache DataFusion catalog.
-        assert_check_table_does_not_exist_error(&context, NORMAL_TABLE_NAME).await;
-    }
-
-    #[tokio::test]
-    async fn test_create_existing_normal_table() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
-
-        assert!(
-            context
-                .create_normal_table(NORMAL_TABLE_NAME, &table::normal_table_schema())
-                .await
-                .is_ok()
-        );
-
-        let result = context
-            .create_normal_table(NORMAL_TABLE_NAME, &table::normal_table_schema())
-            .await;
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!(
-                "Invalid Argument Error: Table with name '{NORMAL_TABLE_NAME}' already exists."
-            )
-        );
-    }
-
-    #[tokio::test]
-    async fn test_create_time_series_table() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
-
-        context
-            .create_time_series_table(&table::time_series_table_metadata())
-            .await
-            .unwrap();
-
-        // The time series table should be saved to the Delta Lake.
-        let time_series_table_metadata = context
+        // The table should be saved to the Delta Lake.
+        let table_metadata = context
             .data_folders
             .local_data_folder
-            .time_series_table_metadata()
+            .table_metadata()
             .await
             .unwrap();
+        assert_eq!(*table_metadata[0], table::table_metadata());
 
-        assert_eq!(
-            time_series_table_metadata.first().unwrap().name,
-            table::time_series_table_metadata().name
-        );
+        // The table should be added to the storage engine, so data can be ingested into it.
+        ingest_record_batch(&context).await.unwrap();
 
-        // The time series table should be registered in the Apache DataFusion catalog.
-        assert_check_table_does_not_exist_error(&context, TIME_SERIES_TABLE_NAME).await;
+        // The table should be registered in the Apache DataFusion catalog.
+        assert!(context.table_exists(TABLE_NAME).unwrap());
     }
 
     #[tokio::test]
-    async fn test_create_existing_time_series_table() {
+    async fn test_create_existing_table() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
-
-        assert!(
-            context
-                .create_time_series_table(&table::time_series_table_metadata())
-                .await
-                .is_ok()
-        );
+        let context = create_context_with_table(&temp_dir).await;
 
         let result = context
-            .create_time_series_table(&table::time_series_table_metadata())
+            .create_table(Arc::new(table::table_metadata()))
             .await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            format!(
-                "Invalid Argument Error: Table with name '{TIME_SERIES_TABLE_NAME}' already exists."
-            )
+            format!("Invalid Argument Error: Table with name '{TABLE_NAME}' already exists.")
         );
     }
 
+    // Tests for register_tables().
     #[tokio::test]
-    async fn test_register_normal_tables() {
-        // The test succeeds if none of the unwrap()s fails.
-
-        // Save a normal table to the Delta Lake.
+    async fn test_register_tables() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
-
-        context
-            .create_normal_table(NORMAL_TABLE_NAME, &table::normal_table_schema())
-            .await
-            .unwrap();
+        create_context_with_table(&temp_dir).await;
 
         // Create a new context to clear the Apache Datafusion catalog.
-        let context_2 = create_context(&temp_dir).await;
+        let context = create_context(&temp_dir).await;
+        context.register_tables().await.unwrap();
 
-        // Register the normal table with Apache DataFusion.
-        context_2.register_normal_tables().await.unwrap();
+        assert!(context.table_exists(TABLE_NAME).unwrap());
     }
 
     #[tokio::test]
-    async fn test_register_time_series_tables() {
-        // The test succeeds if none of the unwrap()s fails.
-
-        // Save a time series table to the Delta Lake.
+    async fn test_insert_into_registered_table() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
+        let context = create_context_with_table(&temp_dir).await;
+        let session_context = context.data_folders.query_data_folder.session_context();
 
-        context
-            .create_time_series_table(&table::time_series_table_metadata())
-            .await
-            .unwrap();
+        // The generated column is left out since it is computed from the stored columns.
+        modelardb_storage::sql_and_concat(
+            session_context,
+            &format!(
+                "INSERT INTO {TABLE_NAME} (timestamp, absolute_value, relative_value) \
+                 VALUES ('2020-01-01 13:00:00', 1, 2)"
+            ),
+        )
+        .await
+        .unwrap();
 
-        // Create a new context to clear the Apache Datafusion catalog.
-        let context_2 = create_context(&temp_dir).await;
+        context.storage_engine.flush().await.unwrap();
 
-        // Register the time series table with Apache DataFusion.
-        context_2.register_time_series_tables().await.unwrap();
+        let query_result = modelardb_storage::sql_and_concat(
+            session_context,
+            &format!("SELECT * FROM {TABLE_NAME}"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(query_result.num_rows(), 1);
     }
 
+    // Tests for drop_table().
     #[tokio::test]
-    async fn test_drop_normal_table() {
+    async fn test_drop_table() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
+        let context = create_context_with_table(&temp_dir).await;
 
-        context
-            .create_normal_table(NORMAL_TABLE_NAME, &table::normal_table_schema())
-            .await
-            .unwrap();
+        context.drop_table(TABLE_NAME).await.unwrap();
 
-        assert_check_table_does_not_exist_error(&context, NORMAL_TABLE_NAME).await;
+        // The table should be deregistered from the Apache DataFusion session context.
+        assert!(!context.table_exists(TABLE_NAME).unwrap());
 
-        context.drop_table(NORMAL_TABLE_NAME).await.unwrap();
-
-        // The normal table should be deregistered from the Apache DataFusion session context.
-        assert!(
-            context
-                .check_table_does_not_exist(NORMAL_TABLE_NAME)
-                .await
-                .is_ok()
+        // The table should be removed from the storage engine.
+        assert_eq!(
+            ingest_record_batch(&context).await.unwrap_err().to_string(),
+            table_does_not_exist_error(TABLE_NAME).to_string()
         );
 
-        // The normal table should be deleted from the Delta Lake.
+        // The table should be deleted from the Delta Lake.
         assert!(
             !context
                 .data_folders
                 .local_data_folder
-                .is_normal_table(NORMAL_TABLE_NAME)
+                .table_exists(TABLE_NAME)
                 .await
                 .unwrap()
         );
-
-        // The normal table should be deleted from the Delta Lake.
-        assert!(!temp_dir.path().join("tables").exists());
-    }
-
-    #[tokio::test]
-    async fn test_drop_time_series_table() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
-
-        context
-            .create_time_series_table(&table::time_series_table_metadata())
-            .await
-            .unwrap();
-
-        assert_check_table_does_not_exist_error(&context, TIME_SERIES_TABLE_NAME).await;
-
-        context.drop_table(TIME_SERIES_TABLE_NAME).await.unwrap();
-
-        // The time series table should be deregistered from the Apache DataFusion session context.
-        assert!(
-            context
-                .check_table_does_not_exist(TIME_SERIES_TABLE_NAME)
-                .await
-                .is_ok()
-        );
-
-        // The time series table should be deleted from the Delta Lake.
-        assert!(
-            !context
-                .data_folders
-                .local_data_folder
-                .is_time_series_table(TIME_SERIES_TABLE_NAME)
-                .await
-                .unwrap()
-        );
-
-        // The time series table should be deleted from the Delta Lake.
         assert!(!temp_dir.path().join("tables").exists());
     }
 
@@ -829,71 +475,34 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let context = create_context(&temp_dir).await;
 
-        let result = context.drop_table("missing_table").await;
+        let result = context.drop_table(MISSING_TABLE_NAME).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            table_does_not_exist_error("missing_table").to_string()
+            table_does_not_exist_error(MISSING_TABLE_NAME).to_string()
         );
     }
 
+    // Tests for truncate_table().
     #[tokio::test]
-    async fn test_truncate_normal_table() {
+    async fn test_truncate_table() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context_with_normal_table(&temp_dir).await;
+        let context = create_context_with_table(&temp_dir).await;
+        table::write_files(&context.data_folders.local_data_folder, 1, 10).await;
+        ingest_record_batch(&context).await.unwrap();
 
+        context.truncate_table(TABLE_NAME).await.unwrap();
+
+        // The table should not be deleted from the Delta Lake.
         let local_data_folder = &context.data_folders.local_data_folder;
-        let mut delta_table = local_data_folder
-            .delta_table(NORMAL_TABLE_NAME)
-            .await
-            .unwrap();
+        assert!(local_data_folder.table_exists(TABLE_NAME).await.unwrap());
 
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 1);
+        // The table data should be deleted from the Delta Lake and the storage engine.
+        assert_eq!(table::file_count(local_data_folder).await, 0);
+        assert_eq!(context.storage_engine.ingested_used_memory_in_bytes(), 0);
 
-        context.truncate_table(NORMAL_TABLE_NAME).await.unwrap();
-
-        // The normal table should not be deleted from the Delta Lake.
-        assert!(
-            local_data_folder
-                .is_normal_table(NORMAL_TABLE_NAME)
-                .await
-                .unwrap()
-        );
-
-        // The normal table data should be deleted from the Delta Lake.
-        delta_table.load().await.unwrap();
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_truncate_time_series_table() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context_with_time_series_table(&temp_dir).await;
-
-        let local_data_folder = &context.data_folders.local_data_folder;
-        let mut delta_table = local_data_folder
-            .delta_table(TIME_SERIES_TABLE_NAME)
-            .await
-            .unwrap();
-
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 1);
-
-        context
-            .truncate_table(TIME_SERIES_TABLE_NAME)
-            .await
-            .unwrap();
-
-        // The time series table should not be deleted from the Delta Lake.
-        assert!(
-            local_data_folder
-                .is_time_series_table(TIME_SERIES_TABLE_NAME)
-                .await
-                .unwrap()
-        );
-
-        // The time series table data should be deleted from the Delta Lake.
-        delta_table.load().await.unwrap();
-        assert_eq!(delta_table.get_file_uris().unwrap().count(), 0);
+        // The table should still be in the storage engine, so data can be ingested into it.
+        ingest_record_batch(&context).await.unwrap();
     }
 
     #[tokio::test]
@@ -901,78 +510,39 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let context = create_context(&temp_dir).await;
 
-        let result = context.truncate_table("missing_table").await;
+        let result = context.truncate_table(MISSING_TABLE_NAME).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            table_does_not_exist_error("missing_table").to_string()
+            table_does_not_exist_error(MISSING_TABLE_NAME).to_string()
         );
     }
 
+    // Tests for vacuum_table().
     #[tokio::test]
-    async fn test_vacuum_normal_table() {
+    async fn test_vacuum_table() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context_with_normal_table(&temp_dir).await;
+        let context = create_context_with_table(&temp_dir).await;
+        table::write_files(&context.data_folders.local_data_folder, 1, 10).await;
 
-        context.truncate_table(NORMAL_TABLE_NAME).await.unwrap();
+        context.truncate_table(TABLE_NAME).await.unwrap();
 
-        // The files should still exist on disk even though they are no longer active.
-        let table_path = format!(
-            "{}/tables/{}",
-            temp_dir.path().to_str().unwrap(),
-            NORMAL_TABLE_NAME
-        );
-        let files = std::fs::read_dir(&table_path).unwrap();
-        assert_eq!(files.count(), 2);
+        // The file should still exist on disk even though it is no longer active.
+        assert_eq!(table::files_in_table_folder(&temp_dir).len(), 2);
 
-        context
-            .vacuum_table(NORMAL_TABLE_NAME, Some(0))
-            .await
-            .unwrap();
+        context.vacuum_table(TABLE_NAME, Some(0)).await.unwrap();
 
         // Only the _delta_log folder should remain.
-        let files = std::fs::read_dir(&table_path).unwrap();
-        assert_eq!(files.count(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_vacuum_time_series_table() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context_with_time_series_table(&temp_dir).await;
-
-        context
-            .truncate_table(TIME_SERIES_TABLE_NAME)
-            .await
-            .unwrap();
-
-        // The files should still exist on disk even though they are no longer active.
-        let column_path = format!(
-            "{}/tables/{}/field_column=0/tag=tag",
-            temp_dir.path().to_str().unwrap(),
-            TIME_SERIES_TABLE_NAME
-        );
-        let files = std::fs::read_dir(&column_path).unwrap();
-        assert_eq!(files.count(), 1);
-
-        context
-            .vacuum_table(TIME_SERIES_TABLE_NAME, Some(0))
-            .await
-            .unwrap();
-
-        // No files should remain in the partition folder.
-        let files = std::fs::read_dir(&column_path).unwrap();
-        assert_eq!(files.count(), 0);
+        assert_eq!(table::files_in_table_folder(&temp_dir), vec!["_delta_log"]);
     }
 
     #[tokio::test]
     async fn test_vacuum_table_with_out_of_bounds_retention_period() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context_with_time_series_table(&temp_dir).await;
+        let context = create_context_with_table(&temp_dir).await;
 
         let retention_period = Some(MAX_RETENTION_PERIOD_IN_SECONDS + 1);
-        let result = context
-            .vacuum_table(TIME_SERIES_TABLE_NAME, retention_period)
-            .await;
+        let result = context.vacuum_table(TABLE_NAME, retention_period).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
@@ -988,107 +558,37 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let context = create_context(&temp_dir).await;
 
-        let result = context.vacuum_table("missing_table", None).await;
+        let result = context.vacuum_table(MISSING_TABLE_NAME, None).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            table_does_not_exist_error("missing_table").to_string()
+            table_does_not_exist_error(MISSING_TABLE_NAME).to_string()
         );
     }
 
+    // Tests for optimize_table().
     #[tokio::test]
-    async fn test_optimize_normal_table() {
+    async fn test_optimize_table() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context_with_normal_table(&temp_dir).await;
-
-        // create_context_with_normal_table() writes one batch. Write three more so there are four
-        // separate commits, each producing a small file.
+        let context = create_context_with_table(&temp_dir).await;
         let local_data_folder = &context.data_folders.local_data_folder;
-        for _ in 0..3 {
-            local_data_folder
-                .write_record_batches(NORMAL_TABLE_NAME, vec![table::normal_table_record_batch()])
-                .await
-                .unwrap();
-        }
 
-        assert_eq!(active_file_count(&context, NORMAL_TABLE_NAME).await, 4);
+        // Write four batches, so there are four separate commits, each producing a small file.
+        table::write_files(local_data_folder, 4, 10).await;
+        assert_eq!(table::file_count(local_data_folder).await, 4);
 
-        context
-            .optimize_table(NORMAL_TABLE_NAME, None)
-            .await
-            .unwrap();
+        context.optimize_table(TABLE_NAME, None).await.unwrap();
 
         // The small files should be merged into a single active file.
-        assert_eq!(active_file_count(&context, NORMAL_TABLE_NAME).await, 1);
-    }
-
-    /// Create a [`Context`] with a normal table named `NORMAL_TABLE_NAME` and write data to it.
-    async fn create_context_with_normal_table(temp_dir: &TempDir) -> Arc<Context> {
-        let context = create_context(temp_dir).await;
-
-        context
-            .create_normal_table(NORMAL_TABLE_NAME, &table::normal_table_schema())
-            .await
-            .unwrap();
-
-        // Write data to the normal table.
-        let local_data_folder = &context.data_folders.local_data_folder;
-        local_data_folder
-            .write_record_batches(NORMAL_TABLE_NAME, vec![table::normal_table_record_batch()])
-            .await
-            .unwrap();
-
-        context
-    }
-
-    #[tokio::test]
-    async fn test_optimize_time_series_table() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context_with_time_series_table(&temp_dir).await;
-
-        // create_context_with_time_series_table() writes one batch. Write three more so there are
-        // four separate commits, each producing a small file.
-        let local_data_folder = &context.data_folders.local_data_folder;
-        for _ in 0..3 {
-            local_data_folder
-                .write_record_batches(
-                    TIME_SERIES_TABLE_NAME,
-                    vec![table::compressed_segments_record_batch()],
-                )
-                .await
-                .unwrap();
-        }
-
-        assert_eq!(active_file_count(&context, TIME_SERIES_TABLE_NAME).await, 4);
-
-        context
-            .optimize_table(TIME_SERIES_TABLE_NAME, None)
-            .await
-            .unwrap();
-
-        // The small files should be merged into a single active file.
-        assert_eq!(active_file_count(&context, TIME_SERIES_TABLE_NAME).await, 1);
-    }
-
-    async fn active_file_count(context: &Context, table_name: &str) -> usize {
-        let delta_table = context
-            .data_folders
-            .local_data_folder
-            .delta_table(table_name)
-            .await
-            .unwrap();
-
-        delta_table.get_file_uris().unwrap().count()
+        assert_eq!(table::file_count(local_data_folder).await, 1);
     }
 
     #[tokio::test]
     async fn test_optimize_table_with_zero_target_file_size() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context_with_time_series_table(&temp_dir).await;
+        let context = create_context_with_table(&temp_dir).await;
 
-        let result = context
-            .optimize_table(TIME_SERIES_TABLE_NAME, Some(0))
-            .await;
+        let result = context.optimize_table(TABLE_NAME, Some(0)).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
@@ -1097,164 +597,89 @@ mod tests {
         );
     }
 
-    /// Create a [`Context`] with a time series table named `TIME_SERIES_TABLE_NAME` and write data
-    /// to it.
-    async fn create_context_with_time_series_table(temp_dir: &TempDir) -> Arc<Context> {
-        let context = create_context(temp_dir).await;
-
-        context
-            .create_time_series_table(&table::time_series_table_metadata())
-            .await
-            .unwrap();
-
-        // Write data to the time series table.
-        let local_data_folder = &context.data_folders.local_data_folder;
-        local_data_folder
-            .write_record_batches(
-                TIME_SERIES_TABLE_NAME,
-                vec![table::compressed_segments_record_batch()],
-            )
-            .await
-            .unwrap();
-
-        context
-    }
-
     #[tokio::test]
     async fn test_optimize_missing_table() {
         let temp_dir = tempfile::tempdir().unwrap();
         let context = create_context(&temp_dir).await;
 
-        let result = context.optimize_table("missing_table", None).await;
+        let result = context.optimize_table(MISSING_TABLE_NAME, None).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            table_does_not_exist_error("missing_table").to_string()
+            table_does_not_exist_error(MISSING_TABLE_NAME).to_string()
         );
     }
 
+    // Tests for table_metadata_from_default_database_schema().
     #[tokio::test]
-    async fn test_time_series_table_metadata_from_default_database_schema() {
+    async fn test_table_metadata_from_default_database_schema() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
+        let context = create_context_with_table(&temp_dir).await;
 
-        context
-            .create_time_series_table(&table::time_series_table_metadata())
+        let table_metadata = context
+            .table_metadata_from_default_database_schema(TABLE_NAME)
             .await
             .unwrap();
 
-        let metadata = context
-            .time_series_table_metadata_from_default_database_schema(TIME_SERIES_TABLE_NAME)
-            .await
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(metadata.name, table::time_series_table_metadata().name);
+        assert_eq!(*table_metadata, table::table_metadata());
     }
 
     #[tokio::test]
-    async fn test_normal_table_time_series_table_metadata_from_default_database_schema() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
-
-        context
-            .create_normal_table(NORMAL_TABLE_NAME, &table::normal_table_schema())
-            .await
-            .unwrap();
-
-        assert!(
-            context
-                .time_series_table_metadata_from_default_database_schema(NORMAL_TABLE_NAME)
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_missing_time_series_table_metadata_from_default_database_schema() {
+    async fn test_missing_table_metadata_from_default_database_schema() {
         let temp_dir = tempfile::tempdir().unwrap();
         let context = create_context(&temp_dir).await;
 
         let result = context
-            .time_series_table_metadata_from_default_database_schema(TIME_SERIES_TABLE_NAME)
+            .table_metadata_from_default_database_schema(MISSING_TABLE_NAME)
             .await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            table_does_not_exist_error(TIME_SERIES_TABLE_NAME).to_string()
+            table_does_not_exist_error(MISSING_TABLE_NAME).to_string()
         );
     }
 
+    // Tests for table_exists().
     #[tokio::test]
-    async fn test_check_if_existing_table_exists() {
+    async fn test_table_exists() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let context = create_context_with_table(&temp_dir).await;
+
+        assert!(context.table_exists(TABLE_NAME).unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_missing_table_exists() {
         let temp_dir = tempfile::tempdir().unwrap();
         let context = create_context(&temp_dir).await;
+
+        assert!(!context.table_exists(MISSING_TABLE_NAME).unwrap());
+    }
+
+    /// Ingest a batch of data into the table in the storage engine. If the data could not be
+    /// ingested, return [`ModelarDbServerError`].
+    async fn ingest_record_batch(context: &Context) -> Result<()> {
+        context
+            .storage_engine
+            .ingest(TABLE_NAME, table::table_record_batch(10))
+            .await
+    }
+
+    /// Create a [`Context`] that uses `temp_dir` as the local data folder and query data folder and
+    /// create the table created by [`table::TABLE_SQL`] in it.
+    async fn create_context_with_table(temp_dir: &TempDir) -> Arc<Context> {
+        let context = create_context(temp_dir).await;
 
         context
-            .create_time_series_table(&table::time_series_table_metadata())
+            .create_table(Arc::new(table::table_metadata()))
             .await
             .unwrap();
-
-        assert_check_table_does_not_exist_error(&context, TIME_SERIES_TABLE_NAME).await;
-    }
-
-    async fn assert_check_table_does_not_exist_error(context: &Arc<Context>, table_name: &str) {
-        let result = context.check_table_does_not_exist(table_name).await;
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!("Invalid Argument Error: Table with name '{table_name}' already exists.")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_check_if_non_existent_table_exists() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
-
-        assert!(
-            context
-                .check_table_does_not_exist(TIME_SERIES_TABLE_NAME)
-                .await
-                .is_ok()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_schema_of_table_in_default_database_schema() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
 
         context
-            .create_time_series_table(&table::time_series_table_metadata())
-            .await
-            .unwrap();
-
-        let schema = context
-            .schema_of_table_in_default_database_schema(TIME_SERIES_TABLE_NAME)
-            .await
-            .unwrap();
-
-        assert_eq!(schema, table::time_series_table_metadata().schema)
     }
 
-    #[tokio::test]
-    async fn test_schema_of_missing_table_in_default_database_schema() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let context = create_context(&temp_dir).await;
-
-        let result = context
-            .schema_of_table_in_default_database_schema("missing_table")
-            .await;
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            table_does_not_exist_error("missing_table").to_string()
-        );
-    }
-
-    /// Create a simple [`Context`] that uses `temp_dir` as the local data folder and query data folder.
+    /// Create a simple [`Context`] that uses `temp_dir` as the local data folder and query data
+    /// folder.
     async fn create_context(temp_dir: &TempDir) -> Arc<Context> {
         let temp_dir_url = temp_dir.path().to_str().unwrap();
         let local_data_folder = Arc::new(DataFolder::open_local_url(temp_dir_url).await.unwrap());

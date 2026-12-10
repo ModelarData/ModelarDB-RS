@@ -20,13 +20,12 @@ use std::sync::Arc;
 
 use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::{Action, Ticket};
-use datafusion::arrow::datatypes::Schema;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use log::info;
 use modelardb_storage::data_folder::DataFolder;
 use modelardb_storage::data_folder::cluster::ClusterMetadata;
-use modelardb_types::types::{Node, TimeSeriesTableMetadata};
+use modelardb_types::types::{Node, TableMetadata};
 use rand::rng;
 use rand::seq::IteratorRandom;
 use tonic::Request;
@@ -106,31 +105,20 @@ impl Cluster {
         &self.key
     }
 
-    /// Initialize the local database schema with the normal tables and time series tables from the
-    /// cluster's database schema using the remote data folder. If the tables to create could not be
-    /// retrieved from the remote data folder, or the tables could not be created, return
-    /// [`ModelarDbServerError`].
+    /// Initialize the local database schema with the tables from the cluster's database schema
+    /// using the remote data folder. If the tables to create could not be retrieved from the remote
+    /// data folder, or the tables could not be created, return [`ModelarDbServerError`].
     pub(crate) async fn retrieve_and_create_tables(&self, context: &Arc<Context>) -> Result<()> {
         let local_data_folder = &context.data_folders.local_data_folder;
 
         validate_local_tables_exist_remotely(local_data_folder, &self.remote_data_folder).await?;
 
         // Validate that all tables that are in both the local and remote data folder are identical.
-        let missing_normal_tables =
-            validate_normal_tables(local_data_folder, &self.remote_data_folder).await?;
-
-        let missing_time_series_tables =
-            validate_time_series_tables(local_data_folder, &self.remote_data_folder).await?;
+        let missing_tables = validate_tables(local_data_folder, &self.remote_data_folder).await?;
 
         // For each table that does not already exist locally, create the table.
-        for (table_name, schema) in missing_normal_tables {
-            context.create_normal_table(&table_name, &schema).await?;
-        }
-
-        for time_series_table_metadata in missing_time_series_tables {
-            context
-                .create_time_series_table(&time_series_table_metadata)
-                .await?;
+        for table_metadata in missing_tables {
+            context.create_table(Arc::new(table_metadata)).await?;
         }
 
         Ok(())
@@ -154,51 +142,15 @@ impl Cluster {
         })
     }
 
-    /// Create a normal table with the given `table_name` and `schema` in the remote data folder and
-    /// in each peer node. If the normal table already exists or could not be created, return
-    /// [`ModelarDbServerError`].
-    pub(crate) async fn create_cluster_normal_table(
-        &self,
-        table_name: &str,
-        schema: &Schema,
-    ) -> Result<()> {
-        // Create the normal table in the remote data folder.
-        self.remote_data_folder
-            .create_normal_table(table_name, schema)
-            .await?;
+    /// Create a table with the given `table_metadata` in the remote data folder and in each peer
+    /// node. If the table already exists or could not be created, return [`ModelarDbServerError`].
+    pub(crate) async fn create_cluster_table(&self, table_metadata: &TableMetadata) -> Result<()> {
+        // Create the table in the remote data folder.
+        self.remote_data_folder.create_table(table_metadata).await?;
 
-        // Create the normal table in each peer node.
-        let protobuf_bytes = modelardb_types::flight::encode_and_serialize_normal_table_metadata(
-            table_name, schema,
-        )?;
-
-        let action = Action {
-            r#type: "CreateTable".to_owned(),
-            body: protobuf_bytes.into(),
-        };
-
-        self.cluster_do_action(action).await?;
-
-        Ok(())
-    }
-
-    /// Create a time series table with the given `time_series_table_metadata` in the remote data
-    /// folder and in each peer node. If the time series table already exists or could not be
-    /// created, return [`ModelarDbServerError`].
-    pub(crate) async fn create_cluster_time_series_table(
-        &self,
-        time_series_table_metadata: &TimeSeriesTableMetadata,
-    ) -> Result<()> {
-        // Create the time series table in the remote data folder.
-        self.remote_data_folder
-            .create_time_series_table(time_series_table_metadata)
-            .await?;
-
-        // Create the time series table in each peer node.
+        // Create the table in each peer node.
         let protobuf_bytes =
-            modelardb_types::flight::encode_and_serialize_time_series_table_metadata(
-                time_series_table_metadata,
-            )?;
+            modelardb_types::flight::encode_and_serialize_table_metadata(table_metadata)?;
 
         let action = Action {
             r#type: "CreateTable".to_owned(),
@@ -433,75 +385,39 @@ async fn validate_local_tables_exist_remotely(
     Ok(())
 }
 
-/// For each normal table in the remote data folder, if the table also exists in the local data
-/// folder, validate that the schemas are identical. If the schemas are not identical, return
-/// [`ModelarDbServerError`]. Return a vector containing the name and schema of each normal table
-/// that is in the remote data folder but not in the local data folder.
-async fn validate_normal_tables(
+/// For each table in the remote data folder, if the table also exists in the local data folder,
+/// validate that the metadata is identical. If the metadata is not identical, return
+/// [`ModelarDbServerError`]. Return a vector containing the metadata of each table that is in the
+/// remote data folder but not in the local data folder.
+async fn validate_tables(
     local_data_folder: &DataFolder,
     remote_data_folder: &DataFolder,
-) -> Result<Vec<(String, Arc<Schema>)>> {
-    let mut missing_normal_tables = vec![];
+) -> Result<Vec<TableMetadata>> {
+    let mut missing_tables = vec![];
 
-    let remote_normal_tables = remote_data_folder.normal_table_names().await?;
+    let remote_table_names = remote_data_folder.table_names().await?;
 
-    for table_name in remote_normal_tables {
-        let remote_schema = normal_table_schema(remote_data_folder, &table_name).await?;
-
-        if let Ok(local_schema) = normal_table_schema(local_data_folder, &table_name).await {
-            if remote_schema != local_schema {
-                return Err(ModelarDbServerError::InvalidState(format!(
-                    "The normal table '{table_name}' has a different schema in the local data \
-                    folder compared to the remote data folder.",
-                )));
-            }
-        } else {
-            missing_normal_tables.push((table_name, remote_schema));
-        }
-    }
-
-    Ok(missing_normal_tables)
-}
-
-/// Retrieve the schema of a normal table from the Delta Lake in the data folder. If the table does
-/// not exist, or the schema could not be retrieved, return [`ModelarDbServerError`].
-async fn normal_table_schema(data_folder: &DataFolder, table_name: &str) -> Result<Arc<Schema>> {
-    Ok(data_folder.table_provider(table_name).await?.schema())
-}
-
-/// For each time series table in the remote data folder, if the table also exists in the local
-/// data folder, validate that the metadata is identical. If the metadata is not identical, return
-/// [`ModelarDbServerError`]. Return a vector containing the metadata of each time series table
-/// that is in the remote data folder but not in the local data folder.
-async fn validate_time_series_tables(
-    local_data_folder: &DataFolder,
-    remote_data_folder: &DataFolder,
-) -> Result<Vec<TimeSeriesTableMetadata>> {
-    let mut missing_time_series_tables = vec![];
-
-    let remote_time_series_tables = remote_data_folder.time_series_table_names().await?;
-
-    for table_name in remote_time_series_tables {
+    for table_name in remote_table_names {
         let remote_metadata = remote_data_folder
-            .time_series_table_metadata_for_time_series_table(&table_name)
+            .table_metadata_for_table(&table_name)
             .await?;
 
         if let Ok(local_metadata) = local_data_folder
-            .time_series_table_metadata_for_time_series_table(&table_name)
+            .table_metadata_for_table(&table_name)
             .await
         {
             if remote_metadata != local_metadata {
                 return Err(ModelarDbServerError::InvalidState(format!(
-                    "The time series table '{table_name}' has different metadata in the local data \
-                    folder compared to the remote data folder.",
+                    "The table '{table_name}' has different metadata in the local data folder \
+                    compared to the remote data folder.",
                 )));
             }
         } else {
-            missing_time_series_tables.push(remote_metadata);
+            missing_tables.push(remote_metadata);
         }
     }
 
-    Ok(missing_time_series_tables)
+    Ok(missing_tables)
 }
 
 #[cfg(test)]
@@ -509,9 +425,11 @@ mod test {
     use super::*;
 
     use clap::Parser;
-    use datafusion::arrow::datatypes::{ArrowPrimitiveType, Field};
-    use modelardb_test::table::{NORMAL_TABLE_NAME, TIME_SERIES_TABLE_NAME};
-    use modelardb_types::types::{ArrowTimestamp, ArrowValue, ErrorBound, ServerMode};
+    use datafusion::arrow::datatypes::{ArrowPrimitiveType, Field, Schema};
+    use modelardb_test::table::TABLE_NAME;
+    use modelardb_types::types::{
+        ArrowTimestamp, ArrowValue, ColumnMetadata, ErrorBound, ServerMode,
+    };
     use tempfile::TempDir;
 
     use crate::ServerArgs;
@@ -519,139 +437,49 @@ mod test {
 
     // Tests for Cluster.
     #[tokio::test]
-    async fn test_retrieve_and_create_missing_local_normal_table() {
+    async fn test_retrieve_and_create_missing_local_table() {
         let local_temp_dir = tempfile::tempdir().unwrap();
         let remote_temp_dir = tempfile::tempdir().unwrap();
 
         let context = create_context(&local_temp_dir, &remote_temp_dir).await;
         let data_folders = context.data_folders.clone();
+        let remote_data_folder = data_folders.maybe_remote_data_folder.as_ref().unwrap();
 
-        // Create a normal table in the remote data folder that should be retrieved and created
-        // in the local data folder and one that already exists.
-        create_normal_table("normal_table_1", "column", &data_folders.local_data_folder).await;
-
-        create_normal_table(
-            "normal_table_1",
-            "column",
-            data_folders.maybe_remote_data_folder.as_ref().unwrap(),
-        )
-        .await;
-
-        create_normal_table(
-            "normal_table_2",
-            "column",
-            data_folders.maybe_remote_data_folder.as_ref().unwrap(),
-        )
-        .await;
+        // Create a table in the remote data folder that should be retrieved and created in the
+        // local data folder and one that already exists.
+        create_table("table_1", "column", &data_folders.local_data_folder).await;
+        create_table("table_1", "column", remote_data_folder).await;
+        create_table("table_2", "column", remote_data_folder).await;
 
         retrieve_and_create_tables(&context).await.unwrap();
 
         assert_eq!(
-            vec!["normal_table_2", "normal_table_1"],
+            vec!["table_2", "table_1"],
             data_folders.local_data_folder.table_names().await.unwrap()
         );
     }
 
     #[tokio::test]
-    async fn test_retrieve_and_create_invalid_local_normal_table() {
+    async fn test_retrieve_and_create_invalid_local_table() {
         let local_temp_dir = tempfile::tempdir().unwrap();
         let remote_temp_dir = tempfile::tempdir().unwrap();
 
         let context = create_context(&local_temp_dir, &remote_temp_dir).await;
         let data_folders = context.data_folders.clone();
+        let remote_data_folder = data_folders.maybe_remote_data_folder.as_ref().unwrap();
 
-        // Create a normal table in the local data folder with the same name as a normal table in
-        // the remote data folder, but with a different schema.
-        create_normal_table(NORMAL_TABLE_NAME, "local", &data_folders.local_data_folder).await;
-
-        create_normal_table(
-            NORMAL_TABLE_NAME,
-            "remote",
-            data_folders.maybe_remote_data_folder.as_ref().unwrap(),
-        )
-        .await;
+        // Create a table in the local data folder with the same name as a table in the remote data
+        // folder, but with a different schema.
+        create_table(TABLE_NAME, "local", &data_folders.local_data_folder).await;
+        create_table(TABLE_NAME, "remote", remote_data_folder).await;
 
         let result = retrieve_and_create_tables(&context).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
             format!(
-                "Invalid State Error: The normal table '{NORMAL_TABLE_NAME}' has a different schema \
-                in the local data folder compared to the remote data folder."
-            )
-        );
-    }
-
-    #[tokio::test]
-    async fn test_retrieve_and_create_missing_local_time_series_table() {
-        let local_temp_dir = tempfile::tempdir().unwrap();
-        let remote_temp_dir = tempfile::tempdir().unwrap();
-
-        let context = create_context(&local_temp_dir, &remote_temp_dir).await;
-        let data_folders = context.data_folders.clone();
-
-        // Create a time series table in the remote data folder that should be retrieved and created
-        // in the local data folder and one that already exists.
-        create_time_series_table(
-            "time_series_table_1",
-            "field",
-            &data_folders.local_data_folder,
-        )
-        .await;
-
-        create_time_series_table(
-            "time_series_table_1",
-            "field",
-            data_folders.maybe_remote_data_folder.as_ref().unwrap(),
-        )
-        .await;
-
-        create_time_series_table(
-            "time_series_table_2",
-            "field",
-            data_folders.maybe_remote_data_folder.as_ref().unwrap(),
-        )
-        .await;
-
-        retrieve_and_create_tables(&context).await.unwrap();
-
-        assert_eq!(
-            vec!["time_series_table_2", "time_series_table_1"],
-            data_folders.local_data_folder.table_names().await.unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_retrieve_and_create_invalid_local_time_series_table() {
-        let local_temp_dir = tempfile::tempdir().unwrap();
-        let remote_temp_dir = tempfile::tempdir().unwrap();
-
-        let context = create_context(&local_temp_dir, &remote_temp_dir).await;
-        let data_folders = context.data_folders.clone();
-
-        // Create a time series table in the local data folder with the same name as a time series
-        // table in the remote data folder, but with a different schema.
-        create_time_series_table(
-            TIME_SERIES_TABLE_NAME,
-            "local",
-            &data_folders.local_data_folder,
-        )
-        .await;
-
-        create_time_series_table(
-            TIME_SERIES_TABLE_NAME,
-            "remote",
-            data_folders.maybe_remote_data_folder.as_ref().unwrap(),
-        )
-        .await;
-
-        let result = retrieve_and_create_tables(&context).await;
-
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!(
-                "Invalid State Error: The time series table '{TIME_SERIES_TABLE_NAME}' has different \
-                metadata in the local data folder compared to the remote data folder."
+                "Invalid State Error: The table '{TABLE_NAME}' has different metadata in the local \
+                data folder compared to the remote data folder."
             )
         );
     }
@@ -665,61 +493,35 @@ mod test {
         let data_folders = context.data_folders.clone();
 
         // Create tables in the local data folder that are not in the remote data folder.
-        create_normal_table(NORMAL_TABLE_NAME, "local", &data_folders.local_data_folder).await;
-
-        create_time_series_table(
-            TIME_SERIES_TABLE_NAME,
-            "local",
-            &data_folders.local_data_folder,
-        )
-        .await;
+        create_table("table_1", "column", &data_folders.local_data_folder).await;
+        create_table("table_2", "column", &data_folders.local_data_folder).await;
 
         let result = retrieve_and_create_tables(&context).await;
 
         assert_eq!(
             result.unwrap_err().to_string(),
-            format!(
-                "Invalid State Error: The following tables do not exist in the remote data folder: \
-                {NORMAL_TABLE_NAME}, {TIME_SERIES_TABLE_NAME}."
-            )
+            "Invalid State Error: The following tables do not exist in the remote data folder: \
+            table_2, table_1."
         );
     }
 
-    /// Create a normal table named `table_name` with a single column named `column_name` in
-    /// `data_folder`.
-    async fn create_normal_table(table_name: &str, column_name: &str, data_folder: &DataFolder) {
-        let schema = Schema::new(vec![Field::new(column_name, ArrowValue::DATA_TYPE, false)]);
-
-        data_folder
-            .create_normal_table(table_name, &schema)
-            .await
-            .unwrap();
-    }
-
-    /// Create a time series table named `table_name` with a field column named `column_name` in
-    /// `data_folder`.
-    async fn create_time_series_table(
-        table_name: &str,
-        column_name: &str,
-        data_folder: &DataFolder,
-    ) {
+    /// Create a table named `table_name` in `data_folder` with a timestamp column and a column
+    /// named `column_name` with an error bound.
+    async fn create_table(table_name: &str, column_name: &str, data_folder: &DataFolder) {
         let query_schema = Arc::new(Schema::new(vec![
-            Field::new("timestamp", ArrowTimestamp::DATA_TYPE, false),
-            Field::new(column_name, ArrowValue::DATA_TYPE, false),
+            Field::new("timestamp", ArrowTimestamp::DATA_TYPE, true),
+            Field::new(column_name, ArrowValue::DATA_TYPE, true),
         ]));
 
-        let time_series_table_metadata = TimeSeriesTableMetadata::try_new(
-            table_name.to_owned(),
-            query_schema,
-            vec![ErrorBound::Lossless, ErrorBound::Lossless],
-            vec![None, None],
-        )
-        .unwrap();
+        let column_metadata = vec![
+            ColumnMetadata::Stored(ErrorBound::Lossless),
+            ColumnMetadata::Stored(ErrorBound::try_new_absolute(1.0).unwrap()),
+        ];
 
-        data_folder
-            .create_time_series_table(&time_series_table_metadata)
-            .await
-            .unwrap();
+        let table_metadata =
+            TableMetadata::try_new(table_name.to_owned(), query_schema, column_metadata).unwrap();
+
+        data_folder.create_table(&table_metadata).await.unwrap();
     }
 
     /// Call [`Cluster::retrieve_and_create_tables`] if the [`ClusterMode`] of `context` is

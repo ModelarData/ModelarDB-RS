@@ -32,7 +32,7 @@ use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
 use deltalake::DeltaTable;
 use futures::TryStreamExt;
-use modelardb_types::types::TimeSeriesTableMetadata;
+use modelardb_types::types::TableMetadata;
 use tracing::{debug, info, warn};
 
 use crate::WRITE_AHEAD_LOG_FOLDER;
@@ -80,8 +80,8 @@ impl WriteAheadLog {
             segment_size_threshold_in_bytes,
         };
 
-        // For each time series table, create a table log if it does not already exist.
-        for metadata in local_data_folder.time_series_table_metadata().await? {
+        // For each table, create a table log if it does not already exist.
+        for metadata in local_data_folder.table_metadata().await? {
             let delta_table = local_data_folder.delta_table(&metadata.name).await?;
             write_ahead_log.create_table_log(&metadata).await?;
 
@@ -102,21 +102,18 @@ impl WriteAheadLog {
         Ok(write_ahead_log)
     }
 
-    /// Create a new segmented log for the table with the given metadata. If a table log already
+    /// Create a new segmented log for the table with `table_metadata`. If a table log already
     /// exists in the map or the table log could not be created, return [`ModelarDbStorageError`].
     /// Note that if the table log already exists, but it is not present in the map, the existing
     /// table log will be added to the map.
-    pub async fn create_table_log(
-        &mut self,
-        time_series_table_metadata: &TimeSeriesTableMetadata,
-    ) -> Result<()> {
-        let table_name = time_series_table_metadata.name.clone();
+    pub async fn create_table_log(&mut self, table_metadata: &TableMetadata) -> Result<()> {
+        let table_name = table_metadata.name.clone();
 
         if !self.table_logs.contains_key(&table_name) {
             let table_log_path = self.folder_path.join(&table_name);
             let table_log = SegmentedLog::try_new(
                 table_log_path,
-                &time_series_table_metadata.schema,
+                &table_metadata.stored_schema,
                 self.segment_size_threshold_in_bytes,
             )?;
 
@@ -735,9 +732,10 @@ fn read_batches_from_path(path: &Path) -> Result<Vec<RecordBatch>> {
 mod tests {
     use super::*;
 
-    use modelardb_test::table;
-    use modelardb_test::table::TIME_SERIES_TABLE_NAME;
+    use modelardb_test::table::{self, TABLE_NAME};
     use tempfile::TempDir;
+
+    use crate::test::{ROW_COUNT, create_data_folder_with_table};
 
     const SEGMENT_SIZE_THRESHOLD_IN_BYTES: u64 = 64 * 1024; // 64 KiB.
 
@@ -751,28 +749,28 @@ mod tests {
 
     #[tokio::test]
     async fn test_try_new_with_existing_table_creates_table_log() {
-        let (_temp_dir, data_folder) = create_data_folder_with_time_series_table().await;
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
         let wal = WriteAheadLog::try_new(&data_folder, SEGMENT_SIZE_THRESHOLD_IN_BYTES)
             .await
             .unwrap();
 
         assert_eq!(wal.table_logs.len(), 1);
-        assert!(wal.table_logs.contains_key(TIME_SERIES_TABLE_NAME));
+        assert!(wal.table_logs.contains_key(TABLE_NAME));
     }
 
     #[tokio::test]
     async fn test_try_new_loads_persisted_batch_ids() {
-        let (_temp_dir, data_folder) = create_data_folder_with_time_series_table().await;
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
 
         // Simulate that data was written to the table in a previous process to ensure that the
         // WAL can load already persisted batch ids from the commit history.
-        write_compressed_segments_with_batch_ids(&data_folder, HashSet::from([0, 1, 2])).await;
+        write_record_batch_with_batch_ids(&data_folder, HashSet::from([0, 1, 2])).await;
 
         let wal = WriteAheadLog::try_new(&data_folder, SEGMENT_SIZE_THRESHOLD_IN_BYTES)
             .await
             .unwrap();
 
-        let persisted = wal.table_logs[TIME_SERIES_TABLE_NAME]
+        let persisted = wal.table_logs[TABLE_NAME]
             .persisted_batch_ids
             .lock()
             .unwrap();
@@ -782,33 +780,23 @@ mod tests {
 
     #[tokio::test]
     async fn test_wal_recovery_survives_optimize_and_vacuum() {
-        let (temp_dir, data_folder) = create_data_folder_with_time_series_table().await;
+        let (temp_dir, data_folder) = create_data_folder_with_table().await;
 
         // Write three separate commits, each carrying its own batch ids.
-        write_compressed_segments_with_batch_ids(&data_folder, HashSet::from([0, 1, 2])).await;
-        write_compressed_segments_with_batch_ids(&data_folder, HashSet::from([3, 4, 5])).await;
-        write_compressed_segments_with_batch_ids(&data_folder, HashSet::from([6, 7, 8])).await;
+        write_record_batch_with_batch_ids(&data_folder, HashSet::from([0, 1, 2])).await;
+        write_record_batch_with_batch_ids(&data_folder, HashSet::from([3, 4, 5])).await;
+        write_record_batch_with_batch_ids(&data_folder, HashSet::from([6, 7, 8])).await;
 
-        let column_path = format!(
-            "{}/tables/{}/field_column=0/tag=tag",
-            temp_dir.path().to_str().unwrap(),
-            TIME_SERIES_TABLE_NAME
-        );
-        assert_eq!(std::fs::read_dir(&column_path).unwrap().count(), 3);
+        // The three Apache Parquet files are stored alongside the _delta_log folder.
+        assert_eq!(table::files_in_table_folder(&temp_dir).len(), 4);
 
         // Optimize merges the small files into one, and vacuum physically deletes the stale files
         // left behind. Vacuum should only remove Parquet data files, never the _delta_log commits.
-        data_folder
-            .optimize_table(TIME_SERIES_TABLE_NAME, None)
-            .await
-            .unwrap();
-        data_folder
-            .vacuum_table(TIME_SERIES_TABLE_NAME, Some(0))
-            .await
-            .unwrap();
+        data_folder.optimize_table(TABLE_NAME, None).await.unwrap();
+        data_folder.vacuum_table(TABLE_NAME, Some(0)).await.unwrap();
 
-        // Only the single merged Parquet file should remain on disk.
-        assert_eq!(std::fs::read_dir(&column_path).unwrap().count(), 1);
+        // Only the single merged Apache Parquet file should remain alongside the _delta_log folder.
+        assert_eq!(table::files_in_table_folder(&temp_dir).len(), 2);
 
         // Rebuilding the WAL from the same folder must still recover every persisted batch id from
         // the Delta commit history. This proves optimize and vacuum did not discard the commits
@@ -817,7 +805,7 @@ mod tests {
             .await
             .unwrap();
 
-        let persisted = wal.table_logs[TIME_SERIES_TABLE_NAME]
+        let persisted = wal.table_logs[TABLE_NAME]
             .persisted_batch_ids
             .lock()
             .unwrap();
@@ -839,45 +827,43 @@ mod tests {
     #[tokio::test]
     async fn test_create_table_log_adds_log_for_table() {
         let (_temp_dir, mut wal) = new_empty_write_ahead_log().await;
-        let metadata = table::time_series_table_metadata();
+        let metadata = table::table_metadata();
 
         assert!(wal.table_logs.is_empty());
 
         wal.create_table_log(&metadata).await.unwrap();
 
-        assert!(wal.table_logs.contains_key(TIME_SERIES_TABLE_NAME));
+        assert!(wal.table_logs.contains_key(TABLE_NAME));
     }
 
     #[tokio::test]
     async fn test_create_table_log_fails_if_table_log_already_exists() {
         let (_temp_dir, mut wal) = new_empty_write_ahead_log().await;
-        let metadata = table::time_series_table_metadata();
+        let metadata = table::table_metadata();
 
         wal.create_table_log(&metadata).await.unwrap();
         let result = wal.create_table_log(&metadata).await;
 
         assert_eq!(
             result.err().unwrap().to_string(),
-            format!(
-                "Invalid State Error: Table log for table '{TIME_SERIES_TABLE_NAME}' already exists.",
-            )
+            format!("Invalid State Error: Table log for table '{TABLE_NAME}' already exists.",)
         );
     }
 
     #[tokio::test]
     async fn test_remove_table_log_removes_log_and_directory() {
-        let (_temp_dir, data_folder) = create_data_folder_with_time_series_table().await;
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
         let mut wal = WriteAheadLog::try_new(&data_folder, SEGMENT_SIZE_THRESHOLD_IN_BYTES)
             .await
             .unwrap();
 
-        let log_path = wal.table_logs[TIME_SERIES_TABLE_NAME].folder_path.clone();
+        let log_path = wal.table_logs[TABLE_NAME].folder_path.clone();
         assert!(log_path.exists());
-        assert!(wal.table_logs.contains_key(TIME_SERIES_TABLE_NAME));
+        assert!(wal.table_logs.contains_key(TABLE_NAME));
 
-        wal.remove_table_log(TIME_SERIES_TABLE_NAME).unwrap();
+        wal.remove_table_log(TABLE_NAME).unwrap();
 
-        assert!(!wal.table_logs.contains_key(TIME_SERIES_TABLE_NAME));
+        assert!(!wal.table_logs.contains_key(TABLE_NAME));
         assert!(!log_path.exists());
     }
 
@@ -885,105 +871,77 @@ mod tests {
     async fn test_remove_and_recreate_table_log_resets_batch_ids() {
         let (_temp_dir, mut wal) = new_empty_write_ahead_log().await;
 
-        let metadata = table::time_series_table_metadata();
-        let batch = table::uncompressed_time_series_table_record_batch(10);
+        let metadata = table::table_metadata();
+        let batch = table::table_record_batch(10);
 
         wal.create_table_log(&metadata).await.unwrap();
 
-        wal.append_to_table_log(TIME_SERIES_TABLE_NAME, &batch)
-            .unwrap();
-        wal.append_to_table_log(TIME_SERIES_TABLE_NAME, &batch)
-            .unwrap();
+        wal.append_to_table_log(TABLE_NAME, &batch).unwrap();
+        wal.append_to_table_log(TABLE_NAME, &batch).unwrap();
 
-        wal.remove_table_log(TIME_SERIES_TABLE_NAME).unwrap();
+        wal.remove_table_log(TABLE_NAME).unwrap();
         wal.create_table_log(&metadata).await.unwrap();
 
-        assert_eq!(
-            wal.append_to_table_log(TIME_SERIES_TABLE_NAME, &batch)
-                .unwrap(),
-            0
-        );
+        assert_eq!(wal.append_to_table_log(TABLE_NAME, &batch).unwrap(), 0);
     }
 
     #[tokio::test]
     async fn test_remove_table_log_fails_if_table_log_does_not_exist() {
         let (_temp_dir, mut wal) = new_empty_write_ahead_log().await;
 
-        let result = wal.remove_table_log(TIME_SERIES_TABLE_NAME);
+        let result = wal.remove_table_log(TABLE_NAME);
 
         assert_eq!(
             result.err().unwrap().to_string(),
-            format!(
-                "Invalid State Error: Table log for table '{TIME_SERIES_TABLE_NAME}' does not exist.",
-            )
+            format!("Invalid State Error: Table log for table '{TABLE_NAME}' does not exist.",)
         );
     }
 
     #[tokio::test]
     async fn test_append_to_table_log_returns_incrementing_batch_ids() {
-        let (_temp_dir, data_folder) = create_data_folder_with_time_series_table().await;
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
         let wal = WriteAheadLog::try_new(&data_folder, SEGMENT_SIZE_THRESHOLD_IN_BYTES)
             .await
             .unwrap();
 
-        let batch = table::uncompressed_time_series_table_record_batch(10);
+        let batch = table::table_record_batch(10);
 
-        assert_eq!(
-            wal.append_to_table_log(TIME_SERIES_TABLE_NAME, &batch)
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            wal.append_to_table_log(TIME_SERIES_TABLE_NAME, &batch)
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            wal.append_to_table_log(TIME_SERIES_TABLE_NAME, &batch)
-                .unwrap(),
-            2
-        );
+        assert_eq!(wal.append_to_table_log(TABLE_NAME, &batch).unwrap(), 0);
+        assert_eq!(wal.append_to_table_log(TABLE_NAME, &batch).unwrap(), 1);
+        assert_eq!(wal.append_to_table_log(TABLE_NAME, &batch).unwrap(), 2);
     }
 
     #[tokio::test]
     async fn test_append_to_table_log_fails_if_table_log_does_not_exist() {
         let (_temp_dir, wal) = new_empty_write_ahead_log().await;
 
-        let batch = table::uncompressed_time_series_table_record_batch(10);
-        let result = wal.append_to_table_log(TIME_SERIES_TABLE_NAME, &batch);
+        let batch = table::table_record_batch(10);
+        let result = wal.append_to_table_log(TABLE_NAME, &batch);
 
         assert_eq!(
             result.err().unwrap().to_string(),
-            format!(
-                "Invalid State Error: Table log for table '{TIME_SERIES_TABLE_NAME}' does not exist.",
-            )
+            format!("Invalid State Error: Table log for table '{TABLE_NAME}' does not exist.",)
         );
     }
 
     #[tokio::test]
     async fn test_mark_batches_as_persisted_in_table_log_removes_from_unpersisted() {
-        let (_temp_dir, data_folder) = create_data_folder_with_time_series_table().await;
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
         let wal = WriteAheadLog::try_new(&data_folder, SEGMENT_SIZE_THRESHOLD_IN_BYTES)
             .await
             .unwrap();
 
-        let batch = table::uncompressed_time_series_table_record_batch(10);
-        wal.append_to_table_log(TIME_SERIES_TABLE_NAME, &batch)
-            .unwrap();
-        wal.append_to_table_log(TIME_SERIES_TABLE_NAME, &batch)
-            .unwrap();
+        let batch = table::table_record_batch(10);
+        wal.append_to_table_log(TABLE_NAME, &batch).unwrap();
+        wal.append_to_table_log(TABLE_NAME, &batch).unwrap();
 
-        let unpersisted = wal
-            .unpersisted_batches_in_table_log(TIME_SERIES_TABLE_NAME)
-            .unwrap();
+        let unpersisted = wal.unpersisted_batches_in_table_log(TABLE_NAME).unwrap();
         assert_eq!(unpersisted.len(), 2);
 
-        wal.mark_batches_as_persisted_in_table_log(TIME_SERIES_TABLE_NAME, HashSet::from([0, 1]))
+        wal.mark_batches_as_persisted_in_table_log(TABLE_NAME, HashSet::from([0, 1]))
             .unwrap();
 
-        let unpersisted = wal
-            .unpersisted_batches_in_table_log(TIME_SERIES_TABLE_NAME)
-            .unwrap();
+        let unpersisted = wal.unpersisted_batches_in_table_log(TABLE_NAME).unwrap();
 
         assert!(unpersisted.is_empty());
     }
@@ -992,33 +950,26 @@ mod tests {
     async fn test_mark_batches_as_persisted_in_table_log_fails_if_table_log_does_not_exist() {
         let (_temp_dir, wal) = new_empty_write_ahead_log().await;
 
-        let result =
-            wal.mark_batches_as_persisted_in_table_log(TIME_SERIES_TABLE_NAME, HashSet::new());
+        let result = wal.mark_batches_as_persisted_in_table_log(TABLE_NAME, HashSet::new());
 
         assert_eq!(
             result.err().unwrap().to_string(),
-            format!(
-                "Invalid State Error: Table log for table '{TIME_SERIES_TABLE_NAME}' does not exist.",
-            )
+            format!("Invalid State Error: Table log for table '{TABLE_NAME}' does not exist.",)
         );
     }
 
     #[tokio::test]
     async fn test_unpersisted_batches_in_table_log_returns_all_when_none_persisted() {
-        let (_temp_dir, data_folder) = create_data_folder_with_time_series_table().await;
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
         let wal = WriteAheadLog::try_new(&data_folder, SEGMENT_SIZE_THRESHOLD_IN_BYTES)
             .await
             .unwrap();
 
-        let batch = table::uncompressed_time_series_table_record_batch(10);
-        wal.append_to_table_log(TIME_SERIES_TABLE_NAME, &batch)
-            .unwrap();
-        wal.append_to_table_log(TIME_SERIES_TABLE_NAME, &batch)
-            .unwrap();
+        let batch = table::table_record_batch(10);
+        wal.append_to_table_log(TABLE_NAME, &batch).unwrap();
+        wal.append_to_table_log(TABLE_NAME, &batch).unwrap();
 
-        let unpersisted = wal
-            .unpersisted_batches_in_table_log(TIME_SERIES_TABLE_NAME)
-            .unwrap();
+        let unpersisted = wal.unpersisted_batches_in_table_log(TABLE_NAME).unwrap();
 
         assert_eq!(unpersisted.len(), 2);
     }
@@ -1027,88 +978,67 @@ mod tests {
     async fn test_unpersisted_batches_in_table_log_fails_if_table_log_does_not_exist() {
         let (_temp_dir, wal) = new_empty_write_ahead_log().await;
 
-        let result = wal.unpersisted_batches_in_table_log(TIME_SERIES_TABLE_NAME);
+        let result = wal.unpersisted_batches_in_table_log(TABLE_NAME);
 
         assert_eq!(
             result.err().unwrap().to_string(),
-            format!(
-                "Invalid State Error: Table log for table '{TIME_SERIES_TABLE_NAME}' does not exist.",
-            )
+            format!("Invalid State Error: Table log for table '{TABLE_NAME}' does not exist.",)
         );
     }
 
     #[tokio::test]
     async fn test_truncate_table_log_clears_unpersisted_batches_and_preserves_batch_ids() {
-        let (_temp_dir, data_folder) = create_data_folder_with_time_series_table().await;
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
         let wal = WriteAheadLog::try_new(&data_folder, SEGMENT_SIZE_THRESHOLD_IN_BYTES)
             .await
             .unwrap();
 
-        let batch = table::uncompressed_time_series_table_record_batch(10);
+        let batch = table::table_record_batch(10);
 
-        assert_eq!(
-            wal.append_to_table_log(TIME_SERIES_TABLE_NAME, &batch)
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            wal.append_to_table_log(TIME_SERIES_TABLE_NAME, &batch)
-                .unwrap(),
-            1
-        );
+        assert_eq!(wal.append_to_table_log(TABLE_NAME, &batch).unwrap(), 0);
+        assert_eq!(wal.append_to_table_log(TABLE_NAME, &batch).unwrap(), 1);
 
-        let unpersisted = wal
-            .unpersisted_batches_in_table_log(TIME_SERIES_TABLE_NAME)
-            .unwrap();
+        let unpersisted = wal.unpersisted_batches_in_table_log(TABLE_NAME).unwrap();
         assert_eq!(unpersisted.len(), 2);
 
-        wal.truncate_table_log(TIME_SERIES_TABLE_NAME).unwrap();
+        wal.truncate_table_log(TABLE_NAME).unwrap();
 
-        let unpersisted = wal
-            .unpersisted_batches_in_table_log(TIME_SERIES_TABLE_NAME)
-            .unwrap();
+        let unpersisted = wal.unpersisted_batches_in_table_log(TABLE_NAME).unwrap();
         assert!(unpersisted.is_empty());
 
-        assert_eq!(
-            wal.append_to_table_log(TIME_SERIES_TABLE_NAME, &batch)
-                .unwrap(),
-            2
-        );
+        assert_eq!(wal.append_to_table_log(TABLE_NAME, &batch).unwrap(), 2);
     }
 
     #[tokio::test]
     async fn test_truncate_table_log_fails_if_table_log_does_not_exist() {
         let (_temp_dir, wal) = new_empty_write_ahead_log().await;
 
-        let result = wal.truncate_table_log(TIME_SERIES_TABLE_NAME);
+        let result = wal.truncate_table_log(TABLE_NAME);
 
         assert_eq!(
             result.err().unwrap().to_string(),
-            format!(
-                "Invalid State Error: Table log for table '{TIME_SERIES_TABLE_NAME}' does not exist.",
-            )
+            format!("Invalid State Error: Table log for table '{TABLE_NAME}' does not exist.",)
         );
     }
 
     #[tokio::test]
     async fn test_set_segment_size_threshold_in_bytes_updates_existing_table_logs() {
-        let (_temp_dir, data_folder) = create_data_folder_with_time_series_table().await;
+        let (_temp_dir, data_folder) = create_data_folder_with_table().await;
         let mut wal = WriteAheadLog::try_new(&data_folder, SEGMENT_SIZE_THRESHOLD_IN_BYTES)
             .await
             .unwrap();
 
-        let batch = table::uncompressed_time_series_table_record_batch(10);
+        let batch = table::table_record_batch(10);
         let batch_memory_size = batch.get_array_memory_size() as u64;
 
         // Set the threshold to exactly one batch so the next append closes the segment.
         wal.set_segment_size_threshold_in_bytes(batch_memory_size);
         assert_eq!(wal.segment_size_threshold_in_bytes, batch_memory_size);
 
-        let table_log = wal.table_log(TIME_SERIES_TABLE_NAME).unwrap();
+        let table_log = wal.table_log(TABLE_NAME).unwrap();
         assert_eq!(table_log.segment_size_threshold_in_bytes, batch_memory_size);
 
-        wal.append_to_table_log(TIME_SERIES_TABLE_NAME, &batch)
-            .unwrap();
+        wal.append_to_table_log(TABLE_NAME, &batch).unwrap();
 
         let closed_segments = table_log.closed_segments.lock().unwrap();
         assert_eq!(closed_segments.len(), 1);
@@ -1154,7 +1084,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let (_folder_path, segmented_log) = new_segmented_log(&temp_dir);
 
-        let batch = table::uncompressed_time_series_table_record_batch(10);
+        let batch = table::table_record_batch(10);
         segmented_log.append_and_sync(&batch).unwrap();
 
         let batches = segmented_log.all_batches().unwrap();
@@ -1170,9 +1100,9 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let (_folder_path, segmented_log) = new_segmented_log(&temp_dir);
 
-        let batch_1 = table::uncompressed_time_series_table_record_batch(10);
-        let batch_2 = table::uncompressed_time_series_table_record_batch(20);
-        let batch_3 = table::uncompressed_time_series_table_record_batch(30);
+        let batch_1 = table::table_record_batch(10);
+        let batch_2 = table::table_record_batch(20);
+        let batch_3 = table::table_record_batch(30);
 
         segmented_log.append_and_sync(&batch_1).unwrap();
         segmented_log.append_and_sync(&batch_2).unwrap();
@@ -1193,7 +1123,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let (_folder_path, segmented_log) = new_segmented_log(&temp_dir);
 
-        let batch = table::uncompressed_time_series_table_record_batch(10);
+        let batch = table::table_record_batch(10);
         let segment_batch_count = fill_segment_to_threshold(&segmented_log, &batch);
 
         let closed = segmented_log.closed_segments.lock().unwrap();
@@ -1211,7 +1141,7 @@ mod tests {
         let (folder_path, segmented_log) = new_segmented_log(&temp_dir);
 
         // Write enough batches to close the active segment, then drop.
-        let batch = table::uncompressed_time_series_table_record_batch(10);
+        let batch = table::table_record_batch(10);
         let segment_batch_count = fill_segment_to_threshold(&segmented_log, &batch);
         drop(segmented_log);
 
@@ -1229,7 +1159,7 @@ mod tests {
         let (folder_path, segmented_log) = new_segmented_log(&temp_dir);
 
         // Write enough batches to close the active segment, then drop.
-        let batch = table::uncompressed_time_series_table_record_batch(10);
+        let batch = table::table_record_batch(10);
         let segment_batch_count = fill_segment_to_threshold(&segmented_log, &batch);
         drop(segmented_log);
 
@@ -1248,7 +1178,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let (folder_path, segmented_log) = new_segmented_log(&temp_dir);
 
-        let batch = table::uncompressed_time_series_table_record_batch(10);
+        let batch = table::table_record_batch(10);
 
         // Write enough batches to close the active segment and append to a new active segment,
         // then drop.
@@ -1299,7 +1229,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let (folder_path, segmented_log) = new_segmented_log(&temp_dir);
 
-        let batch = table::uncompressed_time_series_table_record_batch(10);
+        let batch = table::table_record_batch(10);
 
         // Write enough batches to close two segments, persist all, then drop.
         fill_segment_to_threshold(&segmented_log, &batch);
@@ -1325,7 +1255,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let (_folder_path, segmented_log) = new_segmented_log(&temp_dir);
 
-        let batch = table::uncompressed_time_series_table_record_batch(10);
+        let batch = table::table_record_batch(10);
         let segment_batch_count = fill_segment_to_threshold(&segmented_log, &batch);
 
         let segment_path = segmented_log.closed_segments.lock().unwrap()[0]
@@ -1345,7 +1275,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let (_folder_path, segmented_log) = new_segmented_log(&temp_dir);
 
-        let batch = table::uncompressed_time_series_table_record_batch(10);
+        let batch = table::table_record_batch(10);
         let segment_batch_count = fill_segment_to_threshold(&segmented_log, &batch);
 
         let segment_path = segmented_log.closed_segments.lock().unwrap()[0]
@@ -1376,7 +1306,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let (_folder_path, segmented_log) = new_segmented_log(&temp_dir);
 
-        let batch = table::uncompressed_time_series_table_record_batch(10);
+        let batch = table::table_record_batch(10);
 
         // Close five full segments.
         let mut segment_batch_count = 0;
@@ -1395,13 +1325,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_no_batch_ids_in_history_leaves_persisted_set_empty() {
-        let (temp_dir, data_folder) = create_data_folder_with_time_series_table().await;
+        let (temp_dir, data_folder) = create_data_folder_with_table().await;
         let (_wal_dir, segmented_log) = new_segmented_log(&temp_dir);
 
-        let delta_table = data_folder
-            .delta_table(TIME_SERIES_TABLE_NAME)
-            .await
-            .unwrap();
+        let delta_table = data_folder.delta_table(TABLE_NAME).await.unwrap();
 
         segmented_log
             .load_persisted_batches_from_delta_table(delta_table)
@@ -1413,11 +1340,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_load_persisted_batches_loads_single_commit() {
-        let (temp_dir, data_folder) = create_data_folder_with_time_series_table().await;
+        let (temp_dir, data_folder) = create_data_folder_with_table().await;
         let (_wal_dir, segmented_log) = new_segmented_log(&temp_dir);
 
         let delta_table =
-            write_compressed_segments_with_batch_ids(&data_folder, HashSet::from([0, 1, 2])).await;
+            write_record_batch_with_batch_ids(&data_folder, HashSet::from([0, 1, 2])).await;
 
         segmented_log
             .load_persisted_batches_from_delta_table(delta_table)
@@ -1430,12 +1357,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_load_persisted_batches_loads_multiple_commits() {
-        let (temp_dir, data_folder) = create_data_folder_with_time_series_table().await;
+        let (temp_dir, data_folder) = create_data_folder_with_table().await;
         let (_wal_dir, segmented_log) = new_segmented_log(&temp_dir);
 
-        write_compressed_segments_with_batch_ids(&data_folder, HashSet::from([0, 1, 2])).await;
+        write_record_batch_with_batch_ids(&data_folder, HashSet::from([0, 1, 2])).await;
         let delta_table =
-            write_compressed_segments_with_batch_ids(&data_folder, HashSet::from([3, 4, 5])).await;
+            write_record_batch_with_batch_ids(&data_folder, HashSet::from([3, 4, 5])).await;
 
         segmented_log
             .load_persisted_batches_from_delta_table(delta_table)
@@ -1448,10 +1375,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_load_persisted_batches_deletes_fully_persisted_closed_segment() {
-        let (temp_dir, data_folder) = create_data_folder_with_time_series_table().await;
+        let (temp_dir, data_folder) = create_data_folder_with_table().await;
         let (_wal_dir, segmented_log) = new_segmented_log(&temp_dir);
 
-        let batch = table::uncompressed_time_series_table_record_batch(10);
+        let batch = table::table_record_batch(10);
         let segment_batch_count = fill_segment_to_threshold(&segmented_log, &batch);
 
         let segment_path = segmented_log.closed_segments.lock().unwrap()[0]
@@ -1460,7 +1387,7 @@ mod tests {
         assert!(segment_path.exists());
 
         let all_ids: HashSet<u64> = (0..segment_batch_count).collect();
-        let delta_table = write_compressed_segments_with_batch_ids(&data_folder, all_ids).await;
+        let delta_table = write_record_batch_with_batch_ids(&data_folder, all_ids).await;
 
         segmented_log
             .load_persisted_batches_from_delta_table(delta_table)
@@ -1474,10 +1401,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_load_persisted_batches_retains_partially_persisted_closed_segment() {
-        let (temp_dir, data_folder) = create_data_folder_with_time_series_table().await;
+        let (temp_dir, data_folder) = create_data_folder_with_table().await;
         let (_wal_dir, segmented_log) = new_segmented_log(&temp_dir);
 
-        let batch = table::uncompressed_time_series_table_record_batch(10);
+        let batch = table::table_record_batch(10);
         let segment_batch_count = fill_segment_to_threshold(&segmented_log, &batch);
 
         let segment_path = segmented_log.closed_segments.lock().unwrap()[0]
@@ -1485,7 +1412,7 @@ mod tests {
             .clone();
 
         let partial_ids: HashSet<u64> = (0..segment_batch_count - 1).collect();
-        let delta_table = write_compressed_segments_with_batch_ids(&data_folder, partial_ids).await;
+        let delta_table = write_record_batch_with_batch_ids(&data_folder, partial_ids).await;
 
         segmented_log
             .load_persisted_batches_from_delta_table(delta_table)
@@ -1500,29 +1427,14 @@ mod tests {
         );
     }
 
-    async fn create_data_folder_with_time_series_table() -> (TempDir, DataFolder) {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let data_folder = DataFolder::open_local(temp_dir.path()).await.unwrap();
-        let metadata = table::time_series_table_metadata();
-
-        data_folder
-            .create_time_series_table(&metadata)
-            .await
-            .unwrap();
-
-        (temp_dir, data_folder)
-    }
-
-    async fn write_compressed_segments_with_batch_ids(
+    async fn write_record_batch_with_batch_ids(
         data_folder: &DataFolder,
         batch_ids: HashSet<u64>,
     ) -> DeltaTable {
-        let compressed_segments = table::compressed_segments_record_batch();
-
         data_folder
-            .write_record_batches_with_batch_ids(
-                TIME_SERIES_TABLE_NAME,
-                vec![compressed_segments],
+            .write_record_batches(
+                TABLE_NAME,
+                &[table::table_record_batch(ROW_COUNT)],
                 batch_ids,
             )
             .await
@@ -1543,8 +1455,8 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let (_folder_path, segmented_log) = new_segmented_log(&temp_dir);
 
-        let batch_1 = table::uncompressed_time_series_table_record_batch(10);
-        let batch_2 = table::uncompressed_time_series_table_record_batch(20);
+        let batch_1 = table::table_record_batch(10);
+        let batch_2 = table::table_record_batch(20);
         segmented_log.append_and_sync(&batch_1).unwrap();
         segmented_log.append_and_sync(&batch_2).unwrap();
 
@@ -1559,7 +1471,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let (_folder_path, segmented_log) = new_segmented_log(&temp_dir);
 
-        let batch = table::uncompressed_time_series_table_record_batch(10);
+        let batch = table::table_record_batch(10);
         segmented_log.append_and_sync(&batch).unwrap();
         segmented_log.append_and_sync(&batch).unwrap();
 
@@ -1579,9 +1491,9 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let (_folder_path, segmented_log) = new_segmented_log(&temp_dir);
 
-        let batch_1 = table::uncompressed_time_series_table_record_batch(10);
-        let batch_2 = table::uncompressed_time_series_table_record_batch(20);
-        let batch_3 = table::uncompressed_time_series_table_record_batch(30);
+        let batch_1 = table::table_record_batch(10);
+        let batch_2 = table::table_record_batch(20);
+        let batch_3 = table::table_record_batch(30);
         segmented_log.append_and_sync(&batch_1).unwrap();
         segmented_log.append_and_sync(&batch_2).unwrap();
         segmented_log.append_and_sync(&batch_3).unwrap();
@@ -1606,7 +1518,7 @@ mod tests {
         let (_folder_path, segmented_log) = new_segmented_log(&temp_dir);
 
         // Fill one full segment and write two more into the active segment.
-        let batch = table::uncompressed_time_series_table_record_batch(10);
+        let batch = table::table_record_batch(10);
         let segment_batch_count = fill_segment_to_threshold(&segmented_log, &batch);
         segmented_log.append_and_sync(&batch).unwrap();
         segmented_log.append_and_sync(&batch).unwrap();
@@ -1630,7 +1542,7 @@ mod tests {
         let (folder_path, segmented_log) = new_segmented_log(&temp_dir);
 
         // Fill five full segments and write two more into the active segment.
-        let batch = table::uncompressed_time_series_table_record_batch(10);
+        let batch = table::table_record_batch(10);
         for _ in 0..5 {
             fill_segment_to_threshold(&segmented_log, &batch);
         }
@@ -1666,7 +1578,7 @@ mod tests {
         let (_folder_path, segmented_log) = new_segmented_log(&temp_dir);
 
         // Fill one full segment and write two more into the active segment.
-        let batch = table::uncompressed_time_series_table_record_batch(10);
+        let batch = table::table_record_batch(10);
         let segment_batch_count = fill_segment_to_threshold(&segmented_log, &batch);
         segmented_log.append_and_sync(&batch).unwrap();
         segmented_log.append_and_sync(&batch).unwrap();
@@ -1719,17 +1631,17 @@ mod tests {
     }
 
     fn open_segmented_log(folder_path: &Path) -> SegmentedLog {
-        let metadata = table::time_series_table_metadata();
+        let table_metadata = table::table_metadata();
         SegmentedLog::try_new(
             folder_path.to_path_buf(),
-            &metadata.schema,
+            &table_metadata.stored_schema,
             SEGMENT_SIZE_THRESHOLD_IN_BYTES,
         )
         .unwrap()
     }
 
     fn new_segmented_log(temp_dir: &TempDir) -> (PathBuf, SegmentedLog) {
-        let folder_path = temp_dir.path().join(TIME_SERIES_TABLE_NAME);
+        let folder_path = temp_dir.path().join(TABLE_NAME);
         let segmented_log = open_segmented_log(&folder_path);
         (folder_path, segmented_log)
     }

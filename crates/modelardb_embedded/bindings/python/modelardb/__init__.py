@@ -18,7 +18,6 @@ from .cffi import ffi
 from .error_bound import AbsoluteErrorBound, RelativeErrorBound
 from .ffi_array import FFIArray
 from .operations import (
-    Aggregate,
     ModelarDBType,
     Operations,
     open_memory,
@@ -27,4 +26,3 @@ from .operations import (
     open_azure,
     connect,
 )
-from .table import NormalTable, TimeSeriesTable

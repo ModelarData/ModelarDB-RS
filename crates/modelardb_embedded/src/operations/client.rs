@@ -37,7 +37,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use modelardb_auth::BearerInterceptor;
 use modelardb_types::flight::protocol;
 use modelardb_types::functions;
-use modelardb_types::types::Node;
+use modelardb_types::types::{ErrorBound, Node};
 use prost::Message;
 use prost::bytes::Bytes;
 use tonic::codegen::InterceptedService;
@@ -45,11 +45,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Status, Streaming};
 
 use crate::error::{ModelarDbEmbeddedError, Result};
-use crate::operations::{
-    ModelarDBType, Operations, generate_read_time_series_table_sql,
-    try_new_time_series_table_metadata,
-};
-use crate::{Aggregate, TableType};
+use crate::operations::{ModelarDBType, Operations, try_new_table_metadata};
 
 /// Client for connecting to ModelarDB Apache Arrow Flight servers.
 #[derive(Clone)]
@@ -105,8 +101,8 @@ impl Client {
         Ok(())
     }
 
-    /// Flushes all data in memory to disk and then transfers all compressed data to the remote
-    /// object store. If the data could not be flushed, [`ModelarDbEmbeddedError`] is returned.
+    /// Flushes all data in memory to disk and then transfers all data on disk to the remote object
+    /// store. If the data could not be flushed, [`ModelarDbEmbeddedError`] is returned.
     pub async fn flush_node(&mut self) -> Result<()> {
         self.send_action("FlushNode", vec![]).await?;
 
@@ -214,38 +210,31 @@ impl Operations for Client {
         ModelarDBType::from_str(str::from_utf8(&bytes)?)
     }
 
-    /// Creates a table with the name in `table_name` and the information in `table_type`. If the
-    /// table already exists or if the table could not be created, [`ModelarDbEmbeddedError`] is
-    /// returned.
-    async fn create(&mut self, table_name: &str, table_type: TableType) -> Result<()> {
-        // Convert the table metadata to a protobuf message that can be sent to ModelarDB.
-        let protobuf_bytes = match table_type {
-            TableType::NormalTable(schema) => {
-                modelardb_types::flight::encode_and_serialize_normal_table_metadata(
-                    table_name, &schema,
-                )?
-            }
-            TableType::TimeSeriesTable(schema, error_bounds, generated_columns) => {
-                let time_series_table_metadata = try_new_time_series_table_metadata(
-                    table_name,
-                    schema.clone(),
-                    error_bounds,
-                    generated_columns,
-                )?;
-
-                modelardb_types::flight::encode_and_serialize_time_series_table_metadata(
-                    &time_series_table_metadata,
-                )?
-            }
-        };
+    /// Creates a table with the name in `table_name`, the columns in `schema`, the error bounds in
+    /// `error_bounds`, and the generated column expressions in `generated_columns`. If the metadata
+    /// of the table is invalid, the table already exists, or the table could not be created,
+    /// [`ModelarDbEmbeddedError`] is returned.
+    async fn create(
+        &mut self,
+        table_name: &str,
+        schema: Schema,
+        error_bounds: HashMap<String, ErrorBound>,
+        generated_columns: HashMap<String, String>,
+    ) -> Result<()> {
+        // The metadata is validated before it is sent, so the same errors are returned as for a
+        // data folder.
+        let table_metadata =
+            try_new_table_metadata(table_name, schema, error_bounds, generated_columns)?;
+        let protobuf_bytes =
+            modelardb_types::flight::encode_and_serialize_table_metadata(&table_metadata)?;
 
         self.send_action("CreateTable", protobuf_bytes).await?;
 
         Ok(())
     }
 
-    /// Returns the name of all the tables. If the table names could not be retrieved,
-    /// [`ModelarDbEmbeddedError`] is returned.
+    /// Returns the name of all the tables, sorted by name. If the table names could not be
+    /// retrieved, [`ModelarDbEmbeddedError`] is returned.
     async fn tables(&mut self) -> Result<Vec<String>> {
         let criteria = Criteria {
             expression: vec![].into(),
@@ -260,6 +249,8 @@ impl Operations for Client {
                     table_names.push(table);
                 }
             }
+
+            table_names.sort();
 
             Ok(table_names)
         } else {
@@ -279,15 +270,21 @@ impl Operations for Client {
         Ok(convert::try_schema_from_ipc_buffer(&schema_result.schema)?)
     }
 
-    /// Writes the data in `uncompressed_data` to the table with the table name in `table_name`.
-    /// View arrays in `uncompressed_data` are garbage collected before they are sent, so data that
-    /// is not referenced is not sent to the server. If the schema of `uncompressed_data` does not
-    /// match the schema of the table, or the data could not be written to the table,
-    /// [`ModelarDbEmbeddedError`] is returned.
-    async fn write(&mut self, table_name: &str, uncompressed_data: RecordBatch) -> Result<()> {
+    /// Writes the data in `data` to the table with the name in `table_name`. The node applies the
+    /// error bounds of the table to the data. View arrays in `data` are garbage collected before
+    /// they are sent, so data that is not referenced is not sent to the node. If `data` is empty,
+    /// the schema of `data` does not match the schema of the table, or the data could not be
+    /// written to the table, [`ModelarDbEmbeddedError`] is returned.
+    async fn write(&mut self, table_name: &str, data: RecordBatch) -> Result<()> {
+        if data.num_rows() == 0 {
+            return Err(ModelarDbEmbeddedError::InvalidArgument(
+                "The data is empty.".to_owned(),
+            ));
+        }
+
         // Include the table name in the flight descriptor.
         let flight_descriptor = FlightDescriptor::new_path(vec![table_name.to_owned()]);
-        let garbage_collected_data = functions::garbage_collect_view_arrays(uncompressed_data);
+        let garbage_collected_data = functions::garbage_collect_view_arrays(data);
 
         let flight_data_encoder = FlightDataEncoderBuilder::new()
             .with_flight_descriptor(Some(flight_descriptor))
@@ -322,71 +319,13 @@ impl Operations for Client {
         )))
     }
 
-    /// Executes the SQL in `sql` and writes the result to the normal table with the name in
-    /// `target_table_name` in `target`. Note that if copying data to a time series table, the
-    /// data is compressed again. If the SQL could not be executed or the data could not be written
-    /// to the table, [`ModelarDbEmbeddedError`] is returned.
-    async fn copy(
-        &mut self,
-        sql: &str,
-        target: &mut dyn Operations,
-        target_table_name: &str,
-    ) -> Result<()> {
-        let mut record_batch_stream = self.read(sql).await?;
-
-        while let Some(record_batch) = record_batch_stream.next().await {
-            target.write(target_table_name, record_batch?).await?;
-        }
-
-        Ok(())
-    }
-
-    /// Reads data from the time series table with the table name in `table_name` and returns it as a
-    /// [`RecordBatchStream`]. The remaining parameters optionally specify which subset of the data
-    /// to read. If the data could not be read from the table, [`ModelarDbEmbeddedError`] is
-    /// returned.
-    async fn read_time_series_table(
-        &mut self,
-        table_name: &str,
-        columns: &[(String, Aggregate)],
-        group_by: &[String],
-        maybe_start_time: Option<&str>,
-        maybe_end_time: Option<&str>,
-        tags: HashMap<String, String>,
-    ) -> Result<Pin<Box<dyn RecordBatchStream + Send>>> {
-        let schema = self.schema(table_name).await?;
-
-        let sql = generate_read_time_series_table_sql(
-            table_name,
-            &schema,
-            columns,
-            group_by,
-            maybe_start_time,
-            maybe_end_time,
-            tags,
-        );
-
-        self.read(&sql).await
-    }
-
-    async fn copy_time_series_table(
-        &self,
-        _source_table_name: &str,
-        _target: &dyn Operations,
-        _target_table_name: &str,
-        _maybe_start_time: Option<&str>,
-        _maybe_end_time: Option<&str>,
-        _tags: HashMap<String, String>,
-    ) -> Result<()> {
-        Err(ModelarDbEmbeddedError::Unimplemented(
-            "The ModelarDB client does not support copying time series tables.".to_owned(),
-        ))
-    }
-
+    /// Moving data out of a node is not supported. Queries only read data the node has written to
+    /// disk, while a truncate also deletes the data in the memory of the node, so data that has
+    /// not been written to disk would be lost. [`ModelarDbEmbeddedError`] is always returned.
     async fn r#move(
         &mut self,
         _source_table_name: &str,
-        _target: &dyn Operations,
+        _target: &mut dyn Operations,
         _target_table_name: &str,
     ) -> Result<()> {
         Err(ModelarDbEmbeddedError::Unimplemented(

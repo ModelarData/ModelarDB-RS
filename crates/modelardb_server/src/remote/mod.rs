@@ -49,7 +49,7 @@ use modelardb_auth::authenticator::Authenticator;
 use modelardb_storage::parser::{self, ModelarDbStatement};
 use modelardb_types::flight::protocol;
 use modelardb_types::functions;
-use modelardb_types::types::{ServerMode, Table, TimeSeriesTableMetadata};
+use modelardb_types::types::{ServerMode, TableMetadata};
 use prost::Message;
 use tonic::metadata::{AsciiMetadataValue, MetadataMap};
 use tonic::transport::{Endpoint, Server};
@@ -280,13 +280,12 @@ impl FlightServiceHandler {
         Self { context }
     }
 
-    /// Create a normal table with the given `table_name` and `schema`. If the node is running in a
-    /// cluster, the table is created in the remote data folder and locally in each node in the
-    /// cluster. If not, the table is only created locally.
-    async fn create_normal_table(
+    /// Create a table with the given `table_metadata`. If the node is running in a cluster, the
+    /// table is created in the remote data folder and locally in each node in the cluster. If not,
+    /// the table is only created locally.
+    async fn create_table(
         &self,
-        table_name: &str,
-        schema: &Schema,
+        table_metadata: Arc<TableMetadata>,
         request_metadata: &MetadataMap,
     ) -> StdResult<(), Status> {
         let configuration_manager = self.context.configuration_manager.read().await;
@@ -297,42 +296,13 @@ impl FlightServiceHandler {
             && request_metadata.get("x-cluster-key").is_none()
         {
             cluster
-                .create_cluster_normal_table(table_name, schema)
+                .create_cluster_table(&table_metadata)
                 .await
                 .map_err(error_to_status_invalid_argument)?;
         }
 
         self.context
-            .create_normal_table(table_name, schema)
-            .await
-            .map_err(error_to_status_invalid_argument)?;
-
-        Ok(())
-    }
-
-    /// Create a time series table with the given `time_series_table_metadata`. If the node is
-    /// running in a cluster, the table is created in the remote data folder and locally in each
-    /// node in the cluster. If not, the table is only created locally.
-    async fn create_time_series_table(
-        &self,
-        time_series_table_metadata: &TimeSeriesTableMetadata,
-        request_metadata: &MetadataMap,
-    ) -> StdResult<(), Status> {
-        let configuration_manager = self.context.configuration_manager.read().await;
-
-        // If the cluster key is in the request, the request is from a peer node, which means the
-        // table has already been created in the remote data folder and propagated to all nodes.
-        if let ClusterMode::MultiNode(cluster) = configuration_manager.cluster_mode()
-            && request_metadata.get("x-cluster-key").is_none()
-        {
-            cluster
-                .create_cluster_time_series_table(time_series_table_metadata)
-                .await
-                .map_err(error_to_status_invalid_argument)?;
-        }
-
-        self.context
-            .create_time_series_table(time_series_table_metadata)
+            .create_table(table_metadata)
             .await
             .map_err(error_to_status_invalid_argument)?;
 
@@ -477,51 +447,30 @@ impl FlightServiceHandler {
         Ok(())
     }
 
-    /// While there is still more data to receive, ingest the data into the normal table.
-    async fn ingest_into_normal_table(
+    /// While there is still more data to receive, ingest the data into the table with
+    /// `table_metadata` in the storage engine. The data must have the stored schema of the table.
+    async fn ingest_into_table(
         &self,
-        table_name: &str,
-        schema: &Arc<Schema>,
+        table_metadata: &TableMetadata,
         flight_data_stream: &mut Streaming<FlightData>,
     ) -> StdResult<(), Status> {
         // Retrieve the data until the request does not contain any more data.
         while let Some(flight_data) = flight_data_stream.next().await {
-            let record_batch = flight_data_to_record_batch(&flight_data?, schema)?;
-            let storage_engine = self.context.storage_engine.write().await;
+            let record_batch =
+                flight_data_to_record_batch(&flight_data?, &table_metadata.stored_schema)?;
 
-            // Write record_batch to the normal table with table_name as a compressed Apache Parquet file.
-            storage_engine
-                .insert_record_batch(table_name, record_batch)
+            // Note that the storage engine returns when the data is stored in memory, which means
+            // the data could be lost if the system crashes right after ingesting the data and the
+            // write-ahead log is disabled.
+            self.context
+                .storage_engine
+                .ingest(&table_metadata.name, record_batch)
                 .await
                 .map_err(|error| {
                     Status::internal(format!(
-                        "Data could not be ingested into {table_name}: {error}"
+                        "Data could not be ingested into {}: {error}",
+                        table_metadata.name
                     ))
-                })?;
-        }
-
-        Ok(())
-    }
-
-    /// While there is still more data to receive, ingest the data into the storage engine.
-    async fn ingest_into_time_series_table(
-        &self,
-        time_series_table_metadata: Arc<TimeSeriesTableMetadata>,
-        flight_data_stream: &mut Streaming<FlightData>,
-    ) -> StdResult<(), Status> {
-        // Retrieve the data until the request does not contain any more data.
-        while let Some(flight_data) = flight_data_stream.next().await {
-            let data_points =
-                flight_data_to_record_batch(&flight_data?, &time_series_table_metadata.schema)?;
-            let mut storage_engine = self.context.storage_engine.write().await;
-
-            // Note that the storage engine returns when the data is stored in memory, which means
-            // the data could be lost if the system crashes right after ingesting the data.
-            storage_engine
-                .insert_data_points(time_series_table_metadata.clone(), data_points)
-                .await
-                .map_err(|error| {
-                    Status::internal(format!("Data could not be ingested: {error}"))
                 })?;
         }
 
@@ -614,7 +563,8 @@ impl FlightService for FlightServiceHandler {
         Err(Status::unimplemented("Not implemented."))
     }
 
-    /// Provide the schema of a table in the catalog. The name of the table must be provided as the
+    /// Provide the schema of a table in the catalog with the error bound or generated expression of
+    /// each column in the metadata of its field. The name of the table must be provided as the
     /// first element in `FlightDescriptor.path`.
     async fn get_schema(
         &self,
@@ -622,11 +572,15 @@ impl FlightService for FlightServiceHandler {
     ) -> StdResult<Response<SchemaResult>, Status> {
         let flight_descriptor = request.into_inner();
         let table_name = table_name_from_flight_descriptor(&flight_descriptor)?;
-        let schema = self
+        let table_metadata = self
             .context
-            .schema_of_table_in_default_database_schema(table_name)
+            .table_metadata_from_default_database_schema(table_name)
             .await
             .map_err(error_to_status_invalid_argument)?;
+
+        let schema = table_metadata
+            .schema_with_column_metadata()
+            .map_err(error_to_status_internal)?;
 
         let options = IpcWriteOptions::default();
         let schema_as_ipc = SchemaAsIpc::new(&schema, &options);
@@ -635,8 +589,8 @@ impl FlightService for FlightServiceHandler {
     }
 
     /// Execute a SQL statement provided in UTF-8 and return the schema of the result followed by
-    /// the result itself. Currently, CREATE TABLE, CREATE TIME SERIES TABLE, EXPLAIN, INCLUDE,
-    /// SELECT, INSERT, TRUNCATE, DROP TABLE, VACUUM, and OPTIMIZE are supported.
+    /// the result itself. Currently, CREATE TABLE, EXPLAIN, INCLUDE, SELECT, INSERT, TRUNCATE, DROP
+    /// TABLE, VACUUM, and OPTIMIZE are supported.
     async fn do_get(
         &self,
         request: Request<Ticket>,
@@ -658,14 +612,8 @@ impl FlightService for FlightServiceHandler {
         info!("Executing SQL: '{}'.", sql);
 
         let sendable_record_batch_stream = match modelardb_statement {
-            ModelarDbStatement::CreateNormalTable { name, schema } => {
-                self.create_normal_table(&name, &schema, request.metadata())
-                    .await?;
-
-                Ok(empty_record_batch_stream())
-            }
-            ModelarDbStatement::CreateTimeSeriesTable(time_series_table_metadata) => {
-                self.create_time_series_table(&time_series_table_metadata, request.metadata())
+            ModelarDbStatement::CreateTable(table_metadata) => {
+                self.create_table(table_metadata, request.metadata())
                     .await?;
 
                 Ok(empty_record_batch_stream())
@@ -753,10 +701,10 @@ impl FlightService for FlightServiceHandler {
         )))
     }
 
-    /// Insert data points into a table. The name of the table must be provided as the first element
-    /// of `FlightDescriptor.path` and the schema of the data points must match the schema of the
-    /// table. If the data points are all inserted an empty stream is returned as confirmation,
-    /// otherwise, a `Status` specifying what error occurred is returned.
+    /// Ingest data into a table. The name of the table must be provided as the first element of
+    /// `FlightDescriptor.path` and the schema of the data must match the stored schema of the
+    /// table. If the data is all ingested, an empty stream is returned as confirmation. If not, a
+    /// `Status` specifying what error occurred is returned.
     async fn do_put(
         &self,
         request: Request<Streaming<FlightData>>,
@@ -775,29 +723,15 @@ impl FlightService for FlightServiceHandler {
         let table_name = table_name_from_flight_descriptor(&flight_descriptor)?;
         let normalized_table_name = functions::normalize_name(table_name);
 
-        // Handle the data based on whether it is a normal table or a time series table.
-        if let Some(time_series_table_metadata) = self
+        let table_metadata = self
             .context
-            .time_series_table_metadata_from_default_database_schema(&normalized_table_name)
+            .table_metadata_from_default_database_schema(&normalized_table_name)
             .await
-            .map_err(error_to_status_invalid_argument)?
-        {
-            debug!(
-                "Writing data to time series table '{}'.",
-                normalized_table_name
-            );
-            self.ingest_into_time_series_table(time_series_table_metadata, &mut flight_data_stream)
-                .await?;
-        } else {
-            debug!("Writing data to normal table '{}'.", normalized_table_name);
-            let schema = self
-                .context
-                .schema_of_table_in_default_database_schema(&normalized_table_name)
-                .await
-                .map_err(error_to_status_invalid_argument)?;
-            self.ingest_into_normal_table(&normalized_table_name, &schema, &mut flight_data_stream)
-                .await?;
-        }
+            .map_err(error_to_status_invalid_argument)?;
+
+        debug!("Writing data to table '{}'.", normalized_table_name);
+        self.ingest_into_table(&table_metadata, &mut flight_data_stream)
+            .await?;
 
         // Confirm the data was received.
         Ok(Response::new(Box::pin(stream::empty())))
@@ -815,18 +749,17 @@ impl FlightService for FlightServiceHandler {
     /// following actions are supported:
     /// * `CreateTable`: Create the table given in the [`TableMetadata`](protocol::TableMetadata)
     /// protobuf message in the action body.
-    /// * `FlushMemory`: Flush all data that is currently in memory to disk. This compresses the
-    /// uncompressed data currently in memory and then flushes all compressed data in the storage
-    /// engine to disk.
+    /// * `FlushMemory`: Flush all data that is currently in memory to disk.
     /// * `FlushNode`: An extension of the `FlushMemory` action that first flushes all data that is
-    /// currently in memory to disk and then flushes all compressed data on disk to the remote
-    /// object store. Note that data is only transferred to the remote object store if one was
-    /// provided when starting the server.
-    /// * `KillNode`: An extension of the `FlushMemory` action that first flushes all data that is
-    /// currently in memory to disk, then removes the node from the cluster if necessary, and
-    /// finally kills the process that is running the server. Data is not transferred to the remote
-    /// object store. Use `FlushNode` first if that is required. Note that since the process is
-    /// killed, a conventional response cannot be returned.
+    /// currently in memory to disk and then transfers all data on disk to the remote object store.
+    /// Note that data is only transferred to the remote object store if one was provided when
+    /// starting the server.
+    /// * `KillNode`: An extension of the `FlushMemory` action that first stops the periodic
+    /// maintenance, rejects data ingested from then on, and flushes all data that is currently in
+    /// memory to disk, then removes the node from the cluster if necessary, and finally kills the
+    /// process that is running the server. Data is not transferred to the remote object store. Use
+    /// `FlushNode` first if that is required. Note that since the process is killed, a conventional
+    /// response cannot be returned.
     /// * `GetConfiguration`: Get the current server configuration. The value of each setting in the
     /// configuration is returned in a [`Configuration`](protocol::Configuration) protobuf message.
     /// * `UpdateConfiguration`: Update a single setting in the configuration. The setting to update
@@ -853,24 +786,14 @@ impl FlightService for FlightServiceHandler {
                 modelardb_types::flight::deserialize_and_extract_table_metadata(&action.body)
                     .map_err(error_to_status_invalid_argument)?;
 
-            match table_metadata {
-                Table::NormalTable(table_name, schema) => {
-                    self.create_normal_table(&table_name, &schema, request.metadata())
-                        .await?;
-                }
-                Table::TimeSeriesTable(metadata) => {
-                    self.create_time_series_table(&metadata, request.metadata())
-                        .await?;
-                }
-            }
+            self.create_table(Arc::new(table_metadata), request.metadata())
+                .await?;
 
             // Confirm the tables were created.
             Ok(Response::new(Box::pin(stream::empty())))
         } else if action.r#type == "FlushMemory" {
             self.context
                 .storage_engine
-                .write()
-                .await
                 .flush()
                 .await
                 .map_err(error_to_status_internal)?;
@@ -878,7 +801,7 @@ impl FlightService for FlightServiceHandler {
             // Confirm the data was flushed.
             Ok(Response::new(Box::pin(stream::empty())))
         } else if action.r#type == "FlushNode" {
-            let mut storage_engine = self.context.storage_engine.write().await;
+            let storage_engine = &self.context.storage_engine;
             storage_engine
                 .flush()
                 .await
@@ -891,11 +814,12 @@ impl FlightService for FlightServiceHandler {
             // Confirm the data was flushed.
             Ok(Response::new(Box::pin(stream::empty())))
         } else if action.r#type == "KillNode" {
+            // The storage engine is closed instead of only flushed, so the process is not killed in
+            // the middle of a transfer by the periodic maintenance, and no data is ingested after
+            // the data in memory is flushed.
             self.context
                 .storage_engine
-                .write()
-                .await
-                .flush()
+                .close()
                 .await
                 .map_err(error_to_status_internal)?;
 
@@ -930,7 +854,7 @@ impl FlightService for FlightServiceHandler {
             let maybe_new_value = update_configuration.new_value;
 
             let mut configuration_manager = self.context.configuration_manager.write().await;
-            let storage_engine = self.context.storage_engine.clone();
+            let storage_engine = &self.context.storage_engine;
 
             let invalid_null_error =
                 Status::invalid_argument(format!("New value for {setting} cannot be null."));
@@ -944,19 +868,11 @@ impl FlightService for FlightServiceHandler {
                         .await
                         .map_err(error_to_status_internal)
                 }
-                Ok(protocol::update_configuration::Setting::UncompressedReservedMemoryInBytes) => {
+                Ok(protocol::update_configuration::Setting::BufferSizeThresholdInBytes) => {
                     let new_value = maybe_new_value.ok_or(invalid_null_error)?;
 
                     configuration_manager
-                        .set_uncompressed_reserved_memory_in_bytes(new_value, storage_engine)
-                        .await
-                        .map_err(error_to_status_internal)
-                }
-                Ok(protocol::update_configuration::Setting::CompressedReservedMemoryInBytes) => {
-                    let new_value = maybe_new_value.ok_or(invalid_null_error)?;
-
-                    configuration_manager
-                        .set_compressed_reserved_memory_in_bytes(new_value, storage_engine)
+                        .set_buffer_size_threshold_in_bytes(new_value, storage_engine)
                         .await
                         .map_err(error_to_status_internal)
                 }
@@ -970,7 +886,7 @@ impl FlightService for FlightServiceHandler {
                     let new_value = maybe_new_value.ok_or(invalid_null_error)?;
 
                     configuration_manager
-                        .set_segment_size_threshold_in_bytes(new_value)
+                        .set_segment_size_threshold_in_bytes(new_value, storage_engine)
                         .await
                         .map_err(error_to_status_internal)
                 }
@@ -1056,23 +972,22 @@ impl FlightService for FlightServiceHandler {
 
         let flush_memory_action = ActionType {
             r#type: "FlushMemory".to_owned(),
-            description: "Flush the uncompressed data to disk by compressing and saving the data."
-                .to_owned(),
+            description: "Flush the data in memory to disk.".to_owned(),
         };
 
         let flush_node_action = ActionType {
             r#type: "FlushNode".to_owned(),
-            description: "Flush uncompressed data to disk by compressing and saving the data and \
-                          transfer all compressed data to the remote object store."
+            description: "Flush the data in memory to disk and transfer all data on disk to the \
+                          remote object store."
                 .to_owned(),
         };
 
         let kill_node_action = ActionType {
             r#type: "KillNode".to_owned(),
-            description: "Flush uncompressed data to disk by compressing and saving the data, \
-                          remove the node from the cluster if necessary, and kill the process \
-                          running the server. Data is not transferred to the remote object store. \
-                          Use FlushNode first if that is required."
+            description: "Flush the data in memory to disk, remove the node from the cluster if \
+                          necessary, and kill the process running the server. Data is not \
+                          transferred to the remote object store. Use FlushNode first if that is \
+                          required."
                 .to_owned(),
         };
 
@@ -1128,10 +1043,10 @@ mod tests {
     // Tests for encode_query_result().
     #[tokio::test]
     async fn test_encode_query_result_only_encodes_data_referenced_by_sliced_view_arrays() {
-        // Create a record batch with enough strings that its size is larger then what can be sent.
+        // Create a record batch with enough strings that its size is larger than what can be sent.
         let strings = StringViewArray::from_iter_values((0..4096).map(|i| format!("{i:x>2048}")));
         let schema = Arc::new(Schema::new(vec![Field::new(
-            "tag",
+            "text",
             DataType::Utf8View,
             false,
         )]));
