@@ -68,7 +68,7 @@ jobs:
           tar -xf silo_*.tar.gz silo ;;
         *)
           curl -L -O https://github.com/pgsty/silo/releases/download/RELEASE.2026-10-26T00-00-00Z/silo_20261026000000.0.0_windows_amd64.zip
-          unzip silo_*.zip silo.exe ;;
+          powershell.exe -NoProfile -Command "Expand-Archive -Path silo_*.zip -DestinationPath . -Force" ;;
         esac
 
         ./silo server silo_data_folder --console-address :9001 &
