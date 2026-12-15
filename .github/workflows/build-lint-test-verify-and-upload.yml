@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-name: Build, Lint, Test, and Upload
+name: Build, Lint, Test, Verify, and Upload
 
 on:
   pull_request:
@@ -136,9 +136,35 @@ jobs:
         path: ./target/debug/coverage/
 
 
+  verify:
+    name: Verify
+    # Kani does not execute the Rust code. Instead, it verifies the code against
+    # Rust's semantics, e.g., floating-point arithmetic is modeled as IEEE 754.
+    runs-on: ubuntu-latest
+
+    steps:
+    # Retrieve Code.
+    - name: Checkout
+      uses: actions/checkout@v7
+
+    # Install Kani.
+    - name: Cargo Install Kani
+      run: cargo install --locked kani-verifier
+    - name: Kani Setup
+      run: cargo kani setup
+
+    # Cache Cargo Dependencies.
+    - name: Cache Dependencies
+      uses: Swatinem/rust-cache@v2
+
+    # Run Kani Proofs.
+    - name: Cargo Kani
+      run: cargo kani --jobs --output-format=terse # terse formatting is required for --jobs.
+
+
   build_and_upload_binaries:
     name: Build and Upload Binaries
-    needs: build_lint_and_test
+    needs: [build_lint_and_test, verify]
     if: github.ref == 'refs/heads/main'
 
     runs-on: ${{ matrix.operating-system }}
